@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <initializer_list>
 #include <span>
 
@@ -34,5 +35,5 @@ Mesh makeCubeMesh();
 Mesh makeQuadMesh();
 class Texture;
 // Requires a texture loaded with retainAlpha. Sprite attributes: position 0, UV 1, normal 2.
-Mesh makeSpriteMesh(const Texture& texture);
+Mesh makeSpriteMesh(const Texture& texture, std::span<const std::uint8_t> pixelMask = {});
 } // namespace engine::graphics

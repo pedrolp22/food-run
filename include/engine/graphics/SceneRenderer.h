@@ -13,7 +13,7 @@ class SceneRenderer {
     ~SceneRenderer();
     SceneRenderer(const SceneRenderer&) = delete;
     SceneRenderer& operator=(const SceneRenderer&) = delete;
-    // A per-view retro raster lets diegetic menus fit the window without changing the gameplay raster.
+    // An optional per-view raster overrides the configured retro dimensions.
     void render(const Scene& scene, Size drawableSize, Size retroRaster = {});
     void setSettings(const RenderSettings& settings);
     RenderSettings settings() const;

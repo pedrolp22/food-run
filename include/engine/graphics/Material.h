@@ -25,5 +25,6 @@ struct WindowMaterial {
     bool worldReflections = true; // Planar reflections nearby; sky panorama or captured cubemap farther away.
     float reflectance = .28f;     // Coated glass reflectance at normal incidence, [0, 1]; applies to mapped panes too.
     float backingTint = .18f;     // Brightness of the opaque pane backing beneath reflections, [0, 1].
+    float reflectionDepth = 0;    // Estimated distance behind the glass for cached parallax. Zero follows the pane.
 };
 } // namespace engine::graphics

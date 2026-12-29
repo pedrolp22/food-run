@@ -2,10 +2,11 @@
 
 in vec2 vTexCoord;
 noperspective in vec2 vAffineTexCoord;
+in vec3 vObjectPosition;
 flat in vec3 vNormal;
 flat in float vSide;
 uniform float uAffine;
-out vec4 FragColor;
+layout(location = 0) out vec4 FragColor;
 
 uniform sampler2D uTexture;
 uniform float uTime;
@@ -15,7 +16,20 @@ uniform float uAspect;
 uniform float uOpacity;
 uniform bool uExtruded;
 uniform float uOutlinePixels;
+uniform float uIridescence;
 uniform vec3 uSunDir;
+
+vec3 spriteSheen(vec3 base) {
+    if (uIridescence <= 0.0) { return base; }
+    // Object-space bands cross the caps and contour walls at the same point on the mesh.
+    float sweep = dot(vObjectPosition, vec3(1.32, 0.86, 0.63)) - uTime * 0.72;
+    sweep += 0.08 * sin(6.2831853 * (vObjectPosition.y + 0.23 * vObjectPosition.z) - uTime * 1.3);
+    vec3 spectrum = 0.58 + 0.42 * cos(6.2831853 * (sweep - vec3(0.0, 0.3333, 0.6667)));
+    float gleam = smoothstep(0.68, 1.0, cos(6.2831853 * (sweep + 0.12)));
+    float value = max(base.r, max(base.g, base.b));
+    vec3 foil = (0.30 + 0.70 * value) * spectrum + 0.16 * gleam;
+    return mix(base, foil, uIridescence * (0.82 + 0.18 * gleam));
+}
 
 float silhouetteAlpha(ivec2 pixel, ivec2 size) {
     if (any(lessThan(pixel, ivec2(0))) || any(greaterThanEqual(pixel, size))) {
@@ -49,12 +63,13 @@ vec4 shadeItem(vec2 tc, vec4 texColor) {
 }
 
 void main() {
+    SurfaceData = vec4(0.0);
     vec2 tc = mix(vTexCoord, vAffineTexCoord, uAffine);
     vec4 texColor = sampleSurface(uTexture, tc);
     if (uExtruded) {
         vec4 item = shadeItem(tc, texColor);
         if (vSide < 0.5 && texColor.a < 0.1) { discard; }
-        FragColor = vec4(distanceFog(item.rgb), item.a * clamp(uOpacity, 0.0, 1.0));
+        FragColor = vec4(distanceFog(spriteSheen(item.rgb)), item.a * clamp(uOpacity, 0.0, 1.0));
         return;
     }
     float alpha = step(0.1, texColor.a);
@@ -79,7 +94,7 @@ void main() {
     float ripple = sin(pixelDist * 14.0 - uTime * 5.0 + uSpawnTime * 2.0) * 0.5 + 0.5;
 
     vec3 outlineColor = uRippleColor + vec3(0.30);
-    vec3 finalColor = texColor.rgb * 1.35 + outlineColor * outline * (0.55 + 1.35 * ripple);
+    vec3 finalColor = spriteSheen(texColor.rgb * 1.35 + outlineColor * outline * (0.55 + 1.35 * ripple));
 
     FragColor = vec4(distanceFog(finalColor), clamp(uOpacity, 0.0, 1.0));
 }

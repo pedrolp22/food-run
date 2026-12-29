@@ -84,13 +84,17 @@ float diffuseBurley(MaterialBrdf material, float noL, float voH) {
     return lightScatter * viewScatter * mix(1.0, 1.0 / 1.51, material.roughness) / PI;
 }
 
-vec3 evaluateBrdf(MaterialBrdf material, float noL, float noH, float voH, float alphaSquared) {
+vec3 evaluateBrdf(MaterialBrdf material, float noL, float noH, float voH, float alphaSquared, vec2 lightWeights) {
     vec3 fresnel = fresnelSchlick(voH, material.f0, material.f90);
     vec3 reflected = fresnel * material.energyCompensation;
     vec3 specular = distributionGGX(noH, alphaSquared) * visibilitySmith(material.noV, noL, alphaSquared) * reflected;
     vec3 diffuse = (vec3(1.0) - clamp(reflected, vec3(0.0), vec3(1.0))) * material.diffuseColor *
                    diffuseBurley(material, noL, voH);
-    return diffuse + specular;
+    return diffuse * lightWeights.x + specular * lightWeights.y;
+}
+
+vec3 evaluateBrdf(MaterialBrdf material, float noL, float noH, float voH, float alphaSquared) {
+    return evaluateBrdf(material, noL, noH, voH, alphaSquared, vec2(1.0));
 }
 
 float specularOcclusion(float noV, float occlusion, float roughness) {

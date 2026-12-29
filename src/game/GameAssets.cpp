@@ -1,5 +1,5 @@
 #include "game/GameAssets.h"
-#include "GameConfig.h"
+#include "game/GameConfig.h"
 #include "game/PlayerCharacter.h"
 
 namespace game {
@@ -19,7 +19,6 @@ struct ModelSpec {
 constexpr std::array textures = {
     TextureSpec{TextureId::Road, "textures/road.png", true, true},
     TextureSpec{TextureId::Skyscraper, "textures/skyscraper/skyscraper.png", false, true},
-    TextureSpec{TextureId::Wall, "wall_brick.png", true, true},
     TextureSpec{TextureId::Water, "textures/collectibles/water.png", false},
     TextureSpec{TextureId::Salad, "textures/collectibles/salad.png", false},
     TextureSpec{TextureId::Salmon, "textures/collectibles/salmon.png", false},
@@ -29,7 +28,6 @@ constexpr std::array textures = {
     TextureSpec{TextureId::Sidewalk, "textures/sidewalk.png", true, true},
     TextureSpec{TextureId::ConcreteTiles, "textures/concretetiles.png", true, true},
     TextureSpec{TextureId::BuildingTop, "textures/skyscraper/building_top.png", false, true},
-    TextureSpec{TextureId::Skybox, "textures/sky/skybox.png", false},
     TextureSpec{TextureId::Cloud1, "textures/sky/cloud1.png", false},
     TextureSpec{TextureId::Cloud2, "textures/sky/cloud2.png", false},
     TextureSpec{TextureId::Cloud3, "textures/sky/cloud3.png", false},
@@ -61,30 +59,34 @@ TextureId collectibleTexture(const Entity& entity) {
 } // namespace
 GameAssets::GameAssets(const std::filesystem::path& root, bool mipmapped) {
     for (const auto& asset : textures) {
-        const auto index = static_cast<std::size_t>(asset.id);
+        auto& image = textures_.at(static_cast<std::size_t>(asset.id));
         const bool collectible = asset.id >= TextureId::Water && asset.id <= TextureId::Fries;
-        const bool skyTexture = asset.id == TextureId::Skybox || asset.id == TextureId::Moon ||
-                                (asset.id >= TextureId::Cloud1 && asset.id <= TextureId::Cloud3);
-        const auto filter = !mipmapped || skyTexture || asset.id == TextureId::Leaf ? TextureFilter::Nearest
-                            : asset.materialDetail                                  ? TextureFilter::Trilinear
-                                                                                    : TextureFilter::Mipmapped;
-        textures_[index] = Texture(root / asset.file, {filter, asset.repeat, true, collectible});
+        const bool hudIcon =
+            asset.id == TextureId::HeartRed || asset.id == TextureId::HeartLost || asset.id == TextureId::PointsStar;
+        const bool skyTexture =
+            asset.id == TextureId::Moon || (asset.id >= TextureId::Cloud1 && asset.id <= TextureId::Cloud3);
+        const auto filter = !mipmapped || skyTexture || hudIcon || asset.id == TextureId::Leaf ? TextureFilter::Nearest
+                            : asset.materialDetail ? TextureFilter::Trilinear
+                                                   : TextureFilter::Mipmapped;
+        image.color = Texture(root / asset.file, {filter, asset.repeat, true, collectible || hudIcon});
         if (asset.materialDetail) {
             const auto stem = std::filesystem::path(asset.file).stem().string();
-            surfaceMaps_[index] =
-                Texture(root / "materials" / (stem + "_surface.png"), {TextureFilter::Trilinear, asset.repeat, true});
-            normalMaps_[index] =
-                Texture(root / "materials" / (stem + "_normal.png"), {TextureFilter::Trilinear, asset.repeat, true});
-            if (asset.id == TextureId::Skyscraper || asset.id == TextureId::BrickWindow) {
-                glassMaps_[index] =
-                    Texture(root / "materials" / (stem + "_glass.png"), {TextureFilter::Trilinear, asset.repeat, true});
-            }
+            const auto map = [&](const char* suffix) {
+                return Texture(root / "materials" / (stem + suffix), {TextureFilter::Trilinear, asset.repeat, true});
+            };
+            image.surface = map("_surface.png");
+            image.normal = map("_normal.png");
+            if (asset.id == TextureId::Skyscraper || asset.id == TextureId::BrickWindow)
+                image.glass = map("_glass.png");
         }
+        if (collectible || hudIcon)
+            image.mesh = makeSpriteMesh(image.color);
         if (collectible) {
-            spriteMeshes_[index] = makeSpriteMesh(textures_[index]);
             // Stray alpha pixels in food photos should not emit separate little ripple rings.
-            spriteOutlines_[index] = SpriteOutline(textures_[index], GameConfig::kCollectibleRippleRadiusPixels, true);
+            image.outline = SpriteOutline(image.color, GameConfig::kCollectibleRippleRadiusPixels, true);
         }
+        if (asset.id == TextureId::HeartRed || asset.id == TextureId::PointsStar)
+            image.outline = SpriteOutline(image.color, 5);
     }
     for (const auto& asset : models) {
         auto data = engine::assets::loadGltf(root / "models" / asset.file, asset.height);
@@ -92,66 +94,55 @@ GameAssets::GameAssets(const std::filesystem::path& root, bool mipmapped) {
             preparePlayerModel(data);
         for (auto& primitive : data.primitives) {
             auto& material = primitive.material;
-            // The game's companions supplement assets that have no authored surface maps.
-            const auto companion =
-                material.baseTexture.parent_path() / (material.baseTexture.stem().string() + "_surface.png");
-            if (!material.baseTexture.empty() && material.metallicRoughnessTexture.empty() &&
-                std::filesystem::exists(companion)) {
-                material.metallicRoughnessTexture = companion;
+            if (material.baseTexture.empty())
+                continue;
+            const auto companion = [&](const char* suffix) {
+                return material.baseTexture.parent_path() / (material.baseTexture.stem().string() + suffix);
+            };
+            const auto surface = companion("_surface.png");
+            if (material.metallicRoughnessTexture.empty() && std::filesystem::exists(surface)) {
+                material.metallicRoughnessTexture = surface;
                 material.packedReflectivity = true;
-                if (material.occlusionTexture.empty()) {
-                    material.occlusionTexture = companion;
-                }
+                if (material.occlusionTexture.empty())
+                    material.occlusionTexture = surface;
             }
-            const auto normalCompanion =
-                material.baseTexture.parent_path() / (material.baseTexture.stem().string() + "_normal.png");
-            if (!material.baseTexture.empty() && material.normalTexture.empty() &&
-                std::filesystem::exists(normalCompanion)) {
-                material.normalTexture = normalCompanion;
-                if (asset.id == ModelId::Tree) {
+            const auto normal = companion("_normal.png");
+            if (material.normalTexture.empty() && std::filesystem::exists(normal)) {
+                material.normalTexture = normal;
+                if (asset.id == ModelId::Tree)
                     material.normalScale = GameConfig::kTreeNormalScale;
-                }
             }
         }
         models_[static_cast<std::size_t>(asset.id)] = Model(data);
     }
 }
 const Texture& GameAssets::texture(TextureId id) const {
-    return textures_.at(static_cast<std::size_t>(id));
+    return textures_.at(static_cast<std::size_t>(id)).color;
+}
+const Mesh& GameAssets::spriteMesh(TextureId id) const {
+    return textures_.at(static_cast<std::size_t>(id)).mesh;
+}
+const SpriteOutline& GameAssets::spriteOutline(TextureId id) const {
+    return textures_.at(static_cast<std::size_t>(id)).outline;
 }
 const Model& GameAssets::model(ModelId id) const {
     return models_.at(static_cast<std::size_t>(id));
 }
 MaterialTextures GameAssets::materialTextures(TextureId id) const {
-    const auto index = static_cast<std::size_t>(id);
-    const auto& properties = surfaceMaps_.at(index);
-    const auto& normal = normalMaps_.at(index);
-    const auto& glass = glassMaps_.at(index);
-    return {.properties = properties.id() ? &properties : nullptr,
-            .normal = normal.id() ? &normal : nullptr,
-            .occlusion = properties.id() ? &properties : nullptr,
+    const auto& image = textures_.at(static_cast<std::size_t>(id));
+    const auto* properties = image.surface.id() ? &image.surface : nullptr;
+    return {.properties = properties,
+            .normal = image.normal.id() ? &image.normal : nullptr,
+            .occlusion = properties,
             .normalScale = id == TextureId::Grass   ? GameConfig::kGrassNormalScale
                            : id == TextureId::Fence ? GameConfig::kFenceNormalScale
                            : id == TextureId::Leaf  ? GameConfig::kLeafNormalScale
                                                     : 1,
             .packedReflectivity = true,
-            .glass = glass.id() ? &glass : nullptr};
+            .glass = image.glass.id() ? &image.glass : nullptr};
 }
-MaterialTextures GameAssets::materialTextures(const Texture& texture) const {
-    for (std::size_t index = 0; index < textures_.size(); ++index) {
-        if (&textures_[index] == &texture) {
-            return materialTextures(static_cast<TextureId>(index));
-        }
-    }
-    return {};
-}
-const Texture& GameAssets::collectible(const Entity& entity) const {
-    return texture(collectibleTexture(entity));
-}
-const Mesh& GameAssets::collectibleMesh(const Entity& entity) const {
-    return spriteMeshes_.at(static_cast<std::size_t>(collectibleTexture(entity)));
-}
-const SpriteOutline& GameAssets::collectibleOutline(const Entity& entity) const {
-    return spriteOutlines_.at(static_cast<std::size_t>(collectibleTexture(entity)));
+GameAssets::Collectible GameAssets::collectible(const Entity& entity) const {
+    const auto& image = textures_.at(static_cast<std::size_t>(collectibleTexture(entity)));
+    return {image.color, image.mesh, image.outline};
 }
 } // namespace game

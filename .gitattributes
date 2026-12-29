@@ -10,6 +10,7 @@
 *.vert text eol=lf
 *.frag text eol=lf
 *.png binary
+*.webp binary
 *.bin binary
 *.zip binary
 # Preserve upstream license text verbatim, including its whitespace.

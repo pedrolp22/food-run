@@ -25,15 +25,17 @@ class Window {
     void setSize(graphics::Size size) const;
     bool setBorderless(bool enabled) const;
     bool borderless() const;
-    bool setVsync(bool enabled) const;
+    bool setVsync(bool enabled);
     bool vsync() const;
     graphics::Size drawableSize() const;
     SDL_Window* nativeHandle() const { return window_; }
 
   private:
+    bool applyVsync() const;
     void release();
     SDL_Window* window_ = nullptr;
     void* context_ = nullptr;
     bool videoInitialized_ = false;
+    bool vsyncRequested_ = true;
 };
 } // namespace engine::platform

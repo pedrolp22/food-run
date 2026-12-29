@@ -1,5 +1,5 @@
 #include "game/PlayerCharacter.h"
-#include "GameConfig.h"
+#include "game/GameConfig.h"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -25,7 +25,8 @@ void smoothNormals(engine::assets::PrimitiveData& primitive) {
         SmoothVertexKey key{};
         const std::size_t offset = vertex * kModelVertexStride;
         for (std::size_t axis = 0; axis < 3; ++axis) {
-            key[axis] = static_cast<std::int64_t>(std::llround(primitive.vertices[offset + axis] * positionQuantization));
+            key[axis] =
+                static_cast<std::int64_t>(std::llround(primitive.vertices[offset + axis] * positionQuantization));
         }
         // Vertices at the same position can belong to different parts of a skin.
         // Keep their normals separate when their joint influences differ.
@@ -141,8 +142,8 @@ void repositionShoulder(engine::assets::ModelData& data, int shoulder, int elbow
         if (!inBranch(data, node, shoulder))
             continue;
         auto& rigNode = data.nodes[node];
-        rigNode.worldBind = rigNode.parent >= 0 ? multiply(data.nodes[rigNode.parent].worldBind, rigNode.localBind)
-                                                : rigNode.localBind;
+        rigNode.worldBind =
+            rigNode.parent >= 0 ? multiply(data.nodes[rigNode.parent].worldBind, rigNode.localBind) : rigNode.localBind;
     }
     for (std::size_t skinIndex = 0; skinIndex < data.skins.size(); ++skinIndex) {
         auto& skin = data.skins[skinIndex];
@@ -204,91 +205,73 @@ PlayerCharacter::PlayerCharacter(const engine::assets::ModelData& data)
     update(0, 0, 0, 0);
 }
 void PlayerCharacter::rotate(const Joint& joint, float x, float y, float z) {
-    const auto offset = multiply(rotation(joint.z, z), multiply(rotation(joint.x, x), rotation(joint.y, y)));
-    pose_.setLocal(joint.node, multiply(pose_.data().nodes[joint.node].localBind, offset));
+    rotateFrom(joint, pose_.data().nodes[joint.node].localBind, x, y, z);
 }
 void PlayerCharacter::rotateFrom(const Joint& joint, const Mat4& base, float x, float y, float z) {
     const auto offset = multiply(rotation(joint.z, z), multiply(rotation(joint.x, x), rotation(joint.y, y)));
     pose_.setLocal(joint.node, multiply(base, offset));
 }
-void PlayerCharacter::clearDeath() {
-    deathStarted_ = false;
-    deathReason_ = GameOverReason::None;
-    deathStartLocals_.clear();
-    backward_ = 0;
-}
 void PlayerCharacter::updateDeath(GameOverReason reason, float progress) {
     if (reason == GameOverReason::None) {
-        clearDeath();
+        deathReason_ = reason;
+        backward_ = 0;
         return;
     }
-    if (!deathStarted_ || deathReason_ != reason) {
+    const float t = std::clamp(std::isfinite(progress) ? progress : 0.0f, 0.0f, 1.0f);
+    if (deathReason_ == reason && deathProgress_ == t)
+        return;
+    if (deathReason_ != reason) {
         deathStartLocals_.resize(pose_.data().nodes.size());
         for (std::size_t node = 0; node < deathStartLocals_.size(); ++node)
             deathStartLocals_[node] = pose_.local(static_cast<int>(node));
         deathReason_ = reason;
-        deathStarted_ = true;
     }
-    const float t = std::clamp(std::isfinite(progress) ? progress : 0.0f, 0.0f, 1.0f);
-    const auto ease = [](float value) {
-        const float x = std::clamp(value, 0.0f, 1.0f);
-        return x * x * (3.0f - 2.0f * x);
-    };
-    pose_.reset();
+    deathProgress_ = t;
     for (std::size_t node = 0; node < deathStartLocals_.size(); ++node)
         pose_.setLocal(static_cast<int>(node), deathStartLocals_[node]);
 
     if (reason == GameOverReason::UnhealthyFood) {
-        const float reach = ease(t / .36f);
-        const float fall = ease((t - .22f) / .78f);
+        const float reach = smoothstep(0, .36f, t);
+        const float fall = smoothstep(.22f, 1, t);
         rotateFrom(root_, deathStartLocals_[root_.node], 0, 0, radians(74) * fall);
         rotateFrom(head_, deathStartLocals_[head_.node], 0, 0, -radians(15) * fall);
         for (int side = 0; side < 2; ++side) {
             const float sign = side == 0 ? 1.0f : -1.0f;
-            rotateFrom(shoulders_[side], deathStartLocals_[shoulders_[side].node],
-                       sign * radians(70) * reach, sign * radians(16) * reach);
-            rotateFrom(elbows_[side], deathStartLocals_[elbows_[side].node], 0,
-                       sign * radians(48) * reach);
-            rotateFrom(wrists_[side], deathStartLocals_[wrists_[side].node], 0,
-                       -sign * radians(12) * reach);
-            rotateFrom(thighs_[side], deathStartLocals_[thighs_[side].node], 0, 0,
-                       sign * radians(14) * fall);
-            rotateFrom(knees_[side], deathStartLocals_[knees_[side].node], 0, 0,
-                       radians(18) * fall);
+            rotateFrom(shoulders_[side], deathStartLocals_[shoulders_[side].node], sign * radians(70) * reach,
+                       sign * radians(16) * reach);
+            rotateFrom(elbows_[side], deathStartLocals_[elbows_[side].node], 0, sign * radians(48) * reach);
+            rotateFrom(wrists_[side], deathStartLocals_[wrists_[side].node], 0, -sign * radians(12) * reach);
+            rotateFrom(thighs_[side], deathStartLocals_[thighs_[side].node], 0, 0, sign * radians(14) * fall);
+            rotateFrom(knees_[side], deathStartLocals_[knees_[side].node], 0, 0, radians(18) * fall);
         }
         for (std::size_t i = 0; i < tail_.size(); ++i) {
             const float taper = 1.0f - .07f * static_cast<float>(i);
-            rotateFrom(tail_[i], deathStartLocals_[tail_[i].node], 0,
-                       radians(14) * fall * taper, radians(8) * fall * taper);
+            rotateFrom(tail_[i], deathStartLocals_[tail_[i].node], 0, radians(14) * fall * taper,
+                       radians(8) * fall * taper);
         }
         backward_ = .12f * fall;
         lift_ = .08f * std::sin(kPi * t);
     } else {
-        const float launch = ease(t / .32f);
-        const float fall = ease((t - .18f) / .82f);
+        const float launch = smoothstep(0, .32f, t);
+        const float fall = smoothstep(.18f, 1, t);
         const float tumble = std::sin(kPi * t);
-        rotateFrom(root_, deathStartLocals_[root_.node], radians(16) * tumble, 0,
-                   radians(88) * fall);
+        rotateFrom(root_, deathStartLocals_[root_.node], radians(16) * tumble, 0, radians(88) * fall);
         rotateFrom(head_, deathStartLocals_[head_.node], 0, 0, -radians(12) * fall);
         for (int side = 0; side < 2; ++side) {
             const float sign = side == 0 ? 1.0f : -1.0f;
-            rotateFrom(shoulders_[side], deathStartLocals_[shoulders_[side].node],
-                       sign * radians(38) * launch, -sign * radians(14) * launch);
-            rotateFrom(elbows_[side], deathStartLocals_[elbows_[side].node], 0,
-                       -sign * radians(32) * launch);
-            rotateFrom(wrists_[side], deathStartLocals_[wrists_[side].node], 0,
-                       sign * radians(10) * launch);
-            rotateFrom(thighs_[side], deathStartLocals_[thighs_[side].node], 0, 0,
-                       -sign * radians(24) * launch);
-            rotateFrom(knees_[side], deathStartLocals_[knees_[side].node], 0, 0,
-                       radians(38) * launch);
+            rotateFrom(shoulders_[side], deathStartLocals_[shoulders_[side].node], sign * radians(38) * launch,
+                       -sign * radians(14) * launch);
+            rotateFrom(elbows_[side], deathStartLocals_[elbows_[side].node], 0, -sign * radians(32) * launch);
+            rotateFrom(wrists_[side], deathStartLocals_[wrists_[side].node], 0, sign * radians(10) * launch);
+            rotateFrom(thighs_[side], deathStartLocals_[thighs_[side].node], 0, 0, -sign * radians(24) * launch);
+            rotateFrom(knees_[side], deathStartLocals_[knees_[side].node], 0, 0, radians(38) * launch);
         }
         for (std::size_t i = 0; i < tail_.size(); ++i) {
             const float taper = 1.0f - .07f * static_cast<float>(i);
             rotateFrom(tail_[i], deathStartLocals_[tail_[i].node], radians(20) * tumble * taper,
                        -radians(24) * launch * taper, radians(10) * fall * taper);
         }
-        backward_ = 1.15f * ease(t);
+        backward_ = 1.15f * smoothstep(0, 1, t);
         lift_ = .72f * std::sin(kPi * t);
     }
     pose_.evaluate();
@@ -323,6 +306,7 @@ void PlayerCharacter::update(float playerX, float distance, float time, float sp
     if (speed > 0 || reset)
         phase_ = std::fmod(distance / GameConfig::kPlayerRunStride, 1.f) * 2 * kPi;
     const float cadence = std::clamp(speed / GameConfig::kInitialSpeed, .45f, 1.f);
+    deathProgress_ = -1;
     pose_.reset();
     const float torsoPitch = motion_ * (6 + 1.5f * std::sin(phase_ * 2));
     rotate(root_, laneLean_ * radians(GameConfig::kPlayerLaneLeanDegrees), 0, -radians(torsoPitch));
@@ -356,11 +340,20 @@ void PlayerCharacter::update(float playerX, float distance, float time, float sp
     previousX_ = playerX;
     previousSpeed_ = speed;
 }
+Mat4 PlayerCharacter::transform(Vec3 ground, float runBlend) const {
+    const float feet = pose_.boundsCenter().y - pose_.boundsHalfExtent().y;
+    const float yaw = std::lerp(radians(GameConfig::kMenuCharacterYawDegrees), kPi * .5f + heading_, runBlend);
+    ground.y += lift_;
+    ground.z += backward_;
+    return multiply(translation(ground), multiply(rotateY(yaw), translation({-anchor_.x, -feet, -anchor_.z})));
+}
+
 void PlayerCharacter::updateMenu(float time) {
     if (!std::isfinite(time)) {
         throw std::invalid_argument("Non-finite player menu animation time");
     }
     const float phase = time * (2 * kPi / GameConfig::kPlayerMenuTapPeriod);
+    deathProgress_ = -1;
     const float tapLeft = std::pow(std::max(0.f, std::sin(phase)), 8.f);
     const float tapRight = std::pow(std::max(0.f, std::sin(phase + kPi)), 8.f);
     pose_.reset();
@@ -384,7 +377,7 @@ void PlayerCharacter::updateMenu(float time) {
                radians(3.5f) * std::sin(phase * .6f - i * .4f) * taper, radians(-2));
     }
     pose_.evaluate();
-    lift_ = 0;
+    lift_ = backward_ = 0;
     motion_ = 0;
     laneLean_ = 0;
     heading_ = 0;

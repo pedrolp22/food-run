@@ -9,6 +9,7 @@ uniform bool uExtruded;
 
 out vec2 vTexCoord;
 noperspective out vec2 vAffineTexCoord;
+out vec3 vObjectPosition;
 flat out vec3 vNormal;
 flat out float vSide;
 
@@ -17,6 +18,7 @@ void main() {
     gl_Position = snapVertex(uMvp * vec4(aPosition, 1.0));
     vTexCoord = aTexCoord;
     vAffineTexCoord = aTexCoord;
+    vObjectPosition = aPosition;
     vNormal = uExtruded ? normalize(transpose(inverse(mat3(uModel))) * aNormal) : vec3(0.0, 0.0, 1.0);
     vSide = uExtruded ? 1.0 - abs(aNormal.z) : 0.0;
 }

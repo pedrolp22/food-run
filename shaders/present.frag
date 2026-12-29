@@ -17,7 +17,8 @@ vec3 sceneSample(vec2 uv) {
     // Normal mode reconstructs the lens smoothly, independently of sampler state.
     vec3 lower = mix(framePixel(base), framePixel(base + ivec2(1, 0)), f.x);
     vec3 upper = mix(framePixel(base + ivec2(0, 1)), framePixel(base + ivec2(1, 1)), f.x);
-    return mix(lower, upper, f.y);
+    float attenuation = uEffectsEnabled ? texture(uEffects, uv).r : 1.0;
+    return mix(lower, upper, f.y) * attenuation;
 }
 
 vec3 antialiasedSample(vec2 uv) {
@@ -46,6 +47,6 @@ vec3 antialiasedSample(vec2 uv) {
 
 void main() {
     vec2 sceneUv = lensUv(vTexCoord);
-    vec3 color = antialiasedSample(sceneUv) * screenSpaceAmbientVisibility(sceneUv);
+    vec3 color = antialiasedSample(sceneUv);
     FragColor = vec4(color, 1.0);
 }

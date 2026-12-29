@@ -1,14 +1,15 @@
 #pragma once
 
-#include "GameConfig.h"
 #include "engine/math/Noise.h"
+#include "game/GameConfig.h"
 #include <algorithm>
 
 namespace game::scenery {
 inline constexpr float laneWidth = 1.85f;
 inline constexpr float roadWidth = GameConfig::kLanePositions.back() - GameConfig::kLanePositions.front() + laneWidth;
 inline constexpr float roadHalfEdge = roadWidth * .5f;
-inline constexpr float sidewalkHalfWidth = roadHalfEdge + 1.1f;
+inline constexpr float sidewalkWidth = 1.1f;
+inline constexpr float sidewalkHalfWidth = roadHalfEdge + sidewalkWidth;
 inline constexpr float sidewalkTopY = .04f;
 inline constexpr float brickWidth = GameConfig::kBrickFacadeTileWidth * GameConfig::kBrickBuildingWidthTiles;
 inline constexpr float brickDepth = GameConfig::kBrickFacadeTileWidth * GameConfig::kBrickBuildingDepthTiles;

@@ -1,6 +1,8 @@
 #include "game/GraphicsSettings.h"
-#include "GameConfig.h"
+#include "game/GameConfig.h"
+#include <algorithm>
 #include <array>
+#include <cmath>
 #include <fstream>
 #include <map>
 #include <string>
@@ -12,6 +14,20 @@
 
 namespace game {
 namespace {
+struct Flag {
+    const char* key;
+    bool GraphicsSettings::* member;
+};
+constexpr Flag flags[] = {{"ambient_occlusion", &GraphicsSettings::ambientOcclusion},
+                          {"material_detail", &GraphicsSettings::materialDetail},
+                          {"foliage_particles", &GraphicsSettings::foliageParticles},
+                          {"anti_aliasing", &GraphicsSettings::antiAliasing},
+                          {"vsync", &GraphicsSettings::vsync},
+                          {"retro_mode", &GraphicsSettings::retroMode},
+                          {"dithered_shadows", &GraphicsSettings::ditheredShadows},
+                          {"distance_fog", &GraphicsSettings::distanceFog}};
+constexpr std::array presetNames = {"low", "medium", "high", "custom"};
+
 std::string trim(std::string_view text) {
     const auto first = text.find_first_not_of(" \t\r\n");
     if (first == std::string_view::npos)
@@ -35,6 +51,15 @@ auto qualityValues(const GraphicsSettings& settings) {
 }
 } // namespace
 
+engine::graphics::Size retroRasterFor(engine::graphics::Size drawable) {
+    if (drawable.width <= 0 || drawable.height <= 0)
+        return {};
+    const float scale = std::min({1.f, float(GameConfig::kPsxMaxRasterWidth) / drawable.width,
+                                  float(GameConfig::kPsxMaxRasterHeight) / drawable.height});
+    return {std::max(1, int(std::lround(drawable.width * scale))),
+            std::max(1, int(std::lround(drawable.height * scale)))};
+}
+
 void GraphicsSettings::applyPreset(GraphicsPreset preset) {
     if (preset == GraphicsPreset::Custom)
         return;
@@ -42,7 +67,7 @@ void GraphicsSettings::applyPreset(GraphicsPreset preset) {
     const bool high = preset == GraphicsPreset::High;
     renderScale = low ? 50 : high ? 100 : 75;
     shadows = low ? GraphicsQuality::Off : high ? GraphicsQuality::High : GraphicsQuality::Medium;
-    reflections = low ? GraphicsQuality::Off : high ? GraphicsQuality::High : GraphicsQuality::Medium;
+    reflections = shadows;
     ambientOcclusion = !low;
     materialDetail = !low;
     foliageParticles = !low;
@@ -59,23 +84,33 @@ GraphicsPreset GraphicsSettings::preset() const {
 }
 engine::graphics::RenderSettings GraphicsSettings::renderSettings() const {
     engine::graphics::RenderSettings result;
-    result.retroSize = {GameConfig::kPsxInternalWidth, GameConfig::kPsxInternalHeight};
     result.renderScale = renderScale / 100.0f;
     result.antiAliasing = antiAliasing;
     result.shadows = shadows != GraphicsQuality::Off;
     constexpr std::array shadowSizes = {1, 512, 1024, 2048};
     result.shadowMapSize = shadowSizes[static_cast<int>(shadows)];
     result.screenSpaceAmbientOcclusion = ambientOcclusion;
+    result.outlineStrength = GameConfig::kGeometryOutlineStrength;
+    result.outlineWidth = GameConfig::kGeometryOutlineWidth;
+    result.celShadingStrength = GameConfig::kCelShadingStrength;
     result.materialDetail = materialDetail;
     result.foliageParticles = foliageParticles;
-    const int reflection = static_cast<int>(reflections);
-    constexpr std::array reflectionSizes = {0, 128, 256, 512};
-    constexpr std::array reflectionCounts = {0, 1, 3, 6};
-    result.worldReflectionMapSize = reflection == 0 ? 0 : reflection == 3 ? 128 : 64;
-    result.planarReflectionSize = reflectionSizes[reflection];
-    result.maxPlanarReflections = reflectionCounts[reflection];
-    result.distantPlanarReflectionSize = reflection <= 1 ? 64 : 128;
-    result.maxDistantPlanarUpdatesPerFrame = reflection <= 1 ? 1 : reflection == 2 ? 2 : 4;
+    struct ReflectionQuality {
+        int cubeSize, planeSize, planes, distantSize, captureBudget, pixelBudget;
+    };
+    constexpr ReflectionQuality levels[] = {{0, 0, 0, 64, 1, 0},
+                                            {64, 256, 1, 80, 2, 32'000},
+                                            {64, 512, 1, 112, 3, 72'000},
+                                            {128, 1024, 3, 160, 4, 152'000}};
+    const auto level = levels[static_cast<int>(reflections)];
+    result.worldReflectionMapSize = level.cubeSize;
+    result.planarReflectionSize = level.planeSize;
+    result.maxPlanarReflections = level.planes;
+    result.distantPlanarReflectionSize = level.distantSize;
+    result.maxPlanarUpdatesPerFrame = level.captureBudget;
+    result.maxPlanarPixelsPerFrame = level.pixelBudget;
+    result.distantPlanarReflectionUpdateSeconds = .032f;
+    result.planarReflectionTransitionSeconds = .06f;
     result.retroDitherStrength = GameConfig::kPsxDitherStrength;
     result.psxDitheredShadows = ditheredShadows;
     result.psxDitheredShadowDarkness = GameConfig::kPsxDitheredShadowDarkness;
@@ -84,7 +119,7 @@ engine::graphics::RenderSettings GraphicsSettings::renderSettings() const {
     result.psxFogEnd = GameConfig::kPsxFogEnd;
     result.psxFogColor = {GameConfig::kPsxFogColor[0], GameConfig::kPsxFogColor[1], GameConfig::kPsxFogColor[2]};
     result.psxNightFogColor = {GameConfig::kPsxNightFogColor[0], GameConfig::kPsxNightFogColor[1],
-                              GameConfig::kPsxNightFogColor[2]};
+                               GameConfig::kPsxNightFogColor[2]};
     result.psxFogFollowsSky = GameConfig::kPsxFogFollowsSky;
     return result;
 }
@@ -93,81 +128,56 @@ GraphicsSettings GraphicsSettings::load(const std::filesystem::path& path) {
     std::ifstream input(path);
     std::map<std::string, std::string> values;
     for (std::string line; std::getline(input, line);) {
-        const std::string_view content(line.data(), line.find('#') == std::string::npos ? line.size() : line.find('#'));
+        const auto content = std::string_view(line).substr(0, line.find('#'));
         if (const auto equals = content.find('='); equals != std::string_view::npos)
             values[trim(content.substr(0, equals))] = trim(content.substr(equals + 1));
     }
-    const auto& preset = values["quality"];
-    if (preset == "low")
-        result.applyPreset(GraphicsPreset::Low);
-    else if (preset == "medium")
-        result.applyPreset(GraphicsPreset::Medium);
-    else if (preset == "high")
-        result.applyPreset(GraphicsPreset::High);
+    for (auto preset : {GraphicsPreset::Low, GraphicsPreset::Medium, GraphicsPreset::High}) {
+        if (values["quality"] == presetNames[static_cast<int>(preset)])
+            result.applyPreset(preset);
+    }
     const auto& scale = values["render_scale"];
     if (scale == "50" || scale == "75" || scale == "100")
         result.renderScale = scale == "50" ? 50 : scale == "75" ? 75 : 100;
     result.shadows = parseQuality(values["shadows"], result.shadows);
     result.reflections = parseQuality(values["reflections"], result.reflections);
-    const auto boolean = [&](const char* key, bool& value) {
+    for (const auto& [key, member] : flags) {
         const auto& text = values[key];
         if (text == "true" || text == "1" || text == "on")
-            value = true;
+            result.*member = true;
         else if (text == "false" || text == "0" || text == "off")
-            value = false;
-    };
-    boolean("ambient_occlusion", result.ambientOcclusion);
-    boolean("material_detail", result.materialDetail);
-    boolean("foliage_particles", result.foliageParticles);
-    boolean("anti_aliasing", result.antiAliasing);
-    boolean("vsync", result.vsync);
+            result.*member = false;
+    }
     if (values["display_mode"] == "borderless")
         result.displayMode = DisplayMode::Borderless;
-    else if (values["display_mode"] == "windowed")
-        result.displayMode = DisplayMode::Windowed;
-    boolean("retro_mode", result.retroMode);
-    boolean("dithered_shadows", result.ditheredShadows);
-    boolean("distance_fog", result.distanceFog);
     return result;
 }
 bool GraphicsSettings::save(const std::filesystem::path& path) const {
     auto temporary = path;
     temporary += ".tmp";
-    bool written = false;
-    {
-        std::ofstream output(temporary, std::ios::trunc);
-        constexpr std::array presets = {"low", "medium", "high", "custom"};
-        output << std::boolalpha << "# Food Run graphics settings\n"
-               << "quality = " << presets[static_cast<int>(preset())] << '\n'
-               << "render_scale = " << renderScale << '\n'
-               << "shadows = " << qualityName(shadows) << '\n'
-               << "reflections = " << qualityName(reflections) << '\n'
-               << "ambient_occlusion = " << ambientOcclusion << '\n'
-               << "material_detail = " << materialDetail << '\n'
-               << "foliage_particles = " << foliageParticles << '\n'
-               << "anti_aliasing = " << antiAliasing << '\n'
-               << "vsync = " << vsync << '\n'
-               << "display_mode = " << (displayMode == DisplayMode::Borderless ? "borderless" : "windowed") << '\n'
-               << "retro_mode = " << retroMode << '\n'
-               << "dithered_shadows = " << ditheredShadows << '\n'
-               << "distance_fog = " << distanceFog << '\n';
-        output.flush();
-        written = static_cast<bool>(output);
-    }
-    if (!written) {
-        std::error_code cleanup;
-        std::filesystem::remove(temporary, cleanup);
+    std::ofstream output(temporary, std::ios::trunc);
+    if (!output)
         return false;
-    }
+    output << std::boolalpha << "# Food Run graphics settings\n"
+           << "quality = " << presetNames[static_cast<int>(preset())] << '\n'
+           << "render_scale = " << renderScale << '\n'
+           << "shadows = " << qualityName(shadows) << '\n'
+           << "reflections = " << qualityName(reflections) << '\n'
+           << "display_mode = " << (displayMode == DisplayMode::Borderless ? "borderless" : "windowed") << '\n';
+    for (const auto& [key, member] : flags)
+        output << key << " = " << (this->*member) << '\n';
+    output.close();
+    if (output) {
 #ifdef _WIN32
-    if (MoveFileExW(temporary.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
-        return true;
+        if (MoveFileExW(temporary.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+            return true;
 #else
-    std::error_code error;
-    std::filesystem::rename(temporary, path, error);
-    if (!error)
-        return true;
+        std::error_code error;
+        std::filesystem::rename(temporary, path, error);
+        if (!error)
+            return true;
 #endif
+    }
     std::error_code cleanup;
     std::filesystem::remove(temporary, cleanup);
     return false;

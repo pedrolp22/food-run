@@ -5,8 +5,8 @@
 namespace engine::graphics {
 class RenderTarget {
   public:
-    // ColorDepthAlpha retains alpha for presentation masks; Reflection uses filtered, mipmapped sRGB color.
-    enum class Kind { ColorDepth, ColorDepthAlpha, Shadow, Reflection };
+    // ColorDepthAlpha retains alpha for presentation masks. Reflection stores mipmapped sRGB color and coverage.
+    enum class Kind { ColorDepth, ColorDepthAlpha, Shadow, Reflection, SceneSurfaces, ScreenEffects };
     RenderTarget() = default;
     RenderTarget(Size size, Kind kind, int samples = 1);
     ~RenderTarget();
@@ -22,6 +22,7 @@ class RenderTarget {
     static void bindDefault(Size size);
     unsigned int texture() const { return texture_; }
     unsigned int depthTexture() const { return depthTexture_; }
+    unsigned int surfaceTexture() const { return surfaceTexture_; }
     Size size() const { return size_; }
     int samples() const { return samples_; }
 
@@ -31,6 +32,7 @@ class RenderTarget {
     unsigned int texture_ = 0;
     unsigned int depth_ = 0;
     unsigned int depthTexture_ = 0;
+    unsigned int surfaceTexture_ = 0;
     unsigned int resolveFbo_ = 0;
     unsigned int colorBuffer_ = 0;
     int samples_ = 1;

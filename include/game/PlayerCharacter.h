@@ -14,12 +14,9 @@ class PlayerCharacter {
     void update(float playerX, float distance, float time, float speed);
     void updateMenu(float time);
     void updateDeath(GameOverReason reason, float progress);
-    void clearDeath();
     const engine::assets::ModelPose& pose() const { return pose_; }
-    engine::math::Vec3 anchor() const { return anchor_; }
-    float heading() const { return heading_; }
-    float lift() const { return lift_; }
-    float backward() const { return backward_; }
+    // Align the posed feet to the track and pivot around the body as the camera turns.
+    engine::math::Mat4 transform(engine::math::Vec3 ground, float runBlend) const;
 
   private:
     struct Joint {
@@ -38,7 +35,7 @@ class PlayerCharacter {
     float motion_ = 0, laneLean_ = 0, heading_ = 0, phase_ = 0, lift_ = 0;
     std::vector<engine::math::Mat4> deathStartLocals_;
     GameOverReason deathReason_ = GameOverReason::None;
+    float deathProgress_ = -1;
     float backward_ = 0;
-    bool deathStarted_ = false;
 };
 } // namespace game

@@ -1,6 +1,6 @@
 #version 330 core
 
-out vec4 FragColor;
+layout(location = 0) out vec4 FragColor;
 uniform vec3 uColor;
 uniform float uAlpha;
 
@@ -11,4 +11,5 @@ uniform bool uReceivesShadow;
 void main() {
     float light = uReceivesShadow ? shadowedLight(uLight, uAmbientLight) : uLight;
     FragColor = vec4(distanceFog(uColor * light), uAlpha);
+    writeQuadSurface(uAlpha, 0.0);
 }

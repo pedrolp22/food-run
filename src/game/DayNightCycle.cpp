@@ -1,4 +1,5 @@
 #include "game/DayNightCycle.h"
+#include "engine/math/Math.h"
 #include <algorithm>
 #include <cmath>
 
@@ -6,14 +7,6 @@ namespace game {
 using namespace GameConfig;
 static_assert(kDayNightScoreInterval > 0);
 static_assert(kDayNightTransitionSeconds > kDuskHoldSeconds && kDuskHoldSeconds >= 0);
-namespace {
-float smooth(float t) {
-    return t * t * (3 - 2 * t);
-}
-float mix(float a, float b, float t) {
-    return a + (b - a) * t;
-}
-} // namespace
 void DayNightCycle::update(int score, float deltaTime) {
     if (!std::isfinite(deltaTime) || deltaTime <= 0) {
         return;
@@ -36,11 +29,12 @@ float DayNightCycle::nightBlend(float timeAhead) const {
     }
     constexpr float travel = (kDayNightTransitionSeconds - kDuskHoldSeconds) * .5f;
     if (elapsed < travel) {
-        return mix(from_, .5f, smooth(elapsed / travel));
+        return std::lerp(from_, .5f, engine::math::smoothstep(0, travel, elapsed));
     }
     if (elapsed <= travel + kDuskHoldSeconds) {
         return .5f;
     }
-    return mix(.5f, target_, smooth((elapsed - travel - kDuskHoldSeconds) / travel));
+    return std::lerp(.5f, target_,
+                     engine::math::smoothstep(travel + kDuskHoldSeconds, kDayNightTransitionSeconds, elapsed));
 }
 } // namespace game

@@ -67,7 +67,16 @@ def main():
     parser.add_argument("directory", type=Path)
     parser.add_argument("--smoke-test", action="store_true")
     parser.add_argument("--version-check", action="store_true")
+    parser.add_argument("--release-tag", help="Require exactly the Linux and Windows runtime ZIPs for this tag")
     args = parser.parse_args()
+    if args.release_tag is not None:
+        if not re.fullmatch(r"v\d+\.\d+\.\d+", args.release_tag):
+            parser.error("Expected a release tag such as v0.2.0")
+        expected = {f"foodrun-{args.release_tag[1:]}-{system}-x86_64.zip{suffix}"
+                    for system in ("linux", "windows") for suffix in ("", ".sha256")}
+        actual = {path.name for path in args.directory.iterdir() if path.is_file()}
+        if actual != expected:
+            parser.error(f"Missing {sorted(expected - actual)}, unexpected {sorted(actual - expected)}")
     archives = sorted(path for path in args.directory.glob("foodrun-*.zip") if "-source.zip" not in path.name)
     if not archives:
         parser.error("No Food Run runtime ZIPs found")

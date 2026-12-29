@@ -4,14 +4,15 @@ in vec3 vNormal;
 in vec2 vUv;
 noperspective in vec2 vAffineUv;
 noperspective in vec2 vVertexLight;
-out vec4 FragColor;
+layout(location = 0) out vec4 FragColor;
 
 uniform sampler2D uTexture;
-uniform vec3 uBaseColor;
-uniform float uHasTexture;
+uniform vec3 uColor;
+uniform bool uHasTexture;
 uniform float uAlphaCutoff;
 uniform float uBaseAlpha;
 uniform bool uDoubleSided;
+uniform bool uSilhouetteOutline;
 uniform vec3 uSunDir;
 uniform float uAmbient;
 uniform float uAffine;
@@ -22,9 +23,9 @@ void main() {
     if (uAffine > 0.001) {
         uv = mix(vUv, vAffineUv, uAffine);
     }
-    vec4 texel = uHasTexture > 0.5 ? sampleSurface(uTexture, uv) : vec4(1.0);
+    vec4 texel = uHasTexture ? sampleSurface(uTexture, uv) : vec4(1.0);
     if (texel.a * uBaseAlpha < uAlphaCutoff) { discard; }
-    vec3 baseColor = uBaseColor * texel.rgb;
+    vec3 baseColor = uColor * texel.rgb;
     vec3 normal = normalize(vNormal);
     bool backFace = uDoubleSided && !gl_FrontFacing;
     if (backFace) { normal = -normal; }
@@ -34,6 +35,7 @@ void main() {
     float visibility = sunVisibility(diffuse);
     float light = shade.x * ditheredShadowAmbient(visibility, diffuse) *
                       ambientOcclusionVisibility(visibility, diffuse) +
-                  shade.y * visibility;
+                  celDiffuse(shade.y, shade.x, diffuse) * visibility;
     FragColor = vec4(distanceFog(baseColor * light), 1.0);
+    writeSurface(normal, 1.0, uAlphaCutoff, uSilhouetteOutline);
 }

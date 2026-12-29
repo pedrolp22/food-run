@@ -9,10 +9,6 @@ using namespace engine::graphics;
 using namespace GameConfig;
 using namespace scenery;
 namespace {
-float smooth(float low, float high, float value) {
-    const float t = std::clamp((value - low) / (high - low), 0.0f, 1.0f);
-    return t * t * (3 - 2 * t);
-}
 float closestFraction(Vec2 a, Vec2 b, Vec2 point) {
     const float x = b.x - a.x, z = b.y - a.y;
     const float squared = x * x + z * z;
@@ -79,7 +75,7 @@ void WorldScene::addLeaves(float playerX, float scroll) {
             const Vec3 position = {x, sidewalkTopY - track_.drop(z) + tree.height * .85f * (1 - phase), z};
             const auto rotation =
                 multiply(rotateY(flutter * .7f), rotateX(-kPi * .5f + phase * 2 * kPi + std::sin(flutter) * .5f));
-            const float opacity = smooth(0, .06f, phase) * (1 - smooth(.82f, 1, phase));
+            const float opacity = smoothstep(0, .06f, phase) * (1 - smoothstep(.82f, 1, phase));
             leaf(position, rotation, kLeafSize * std::lerp(.75f, 1.25f, hashFloat(seed, 5)), opacity);
         }
         for (int index = 0; index < kRoadLeavesPerTree; ++index) {
@@ -112,7 +108,7 @@ void WorldScene::addLeaves(float playerX, float scroll) {
                 z -= std::max(2.5f, lifted->second.speed * .65f) * age;
                 x += side * age * .65f + std::sin(age * 7 + spin) * age * .3f;
                 rise = kLeafLiftHeight * 4 * progress * (1 - progress);
-                opacity = 1 - smooth(.2f, 1, progress);
+                opacity = 1 - smoothstep(.2f, 1, progress);
                 rotation =
                     multiply(rotateY(spin + age * 6), rotateX(-kPi * .5f + age * 4 + std::sin(age * 9 + spin) * .6f));
             } else {

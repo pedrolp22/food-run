@@ -28,12 +28,27 @@ RenderSettings checkedSettings(RenderSettings settings) {
 void matrix(int location, const Mat4& value) {
     glUniformMatrix4fv(location, 1, GL_FALSE, value.values.data());
 }
-Vec3 center(const Quad& surface) {
-    return {surface.model.values[12], surface.model.values[13], surface.model.values[14]};
+Vec2 frameScale(Size raster, Size drawable) {
+    const float x = float(drawable.width) / raster.width;
+    const float y = float(drawable.height) / raster.height;
+    const float fit = std::min(x, y);
+    // A raster rounded to the drawable's aspect can differ by half a texel.
+    if (std::abs(x - y) * std::min(raster.width, raster.height) <= .501f * std::max(x, y))
+        return {1, 1};
+    return {fit / x, fit / y};
 }
-float smoothTransition(float start, float end, float value) {
-    const float t = std::clamp((value - start) / (end - start), 0.0f, 1.0f);
-    return t * t * (3 - 2 * t);
+bool subpixelQuad(const Quad& surface, const Mat4& projection, Size viewport) {
+    const auto& m = multiply(projection, surface.model).values;
+    const float nearW = m[15] - .5f * (std::abs(m[3]) + std::abs(m[7]));
+    if (nearW <= 0) {
+        return false;
+    }
+    // Bound the screen span using the nearest corner's depth.
+    const auto span = [&](int axis) {
+        const float center = m[12 + axis] / m[15];
+        return std::abs(m[axis] - center * m[3]) + std::abs(m[4 + axis] - center * m[7]);
+    };
+    return span(0) * viewport.width < nearW && span(1) * viewport.height < nearW;
 }
 Mesh subdividedQuad(int divisions) {
     std::vector<float> vertices;
@@ -67,8 +82,9 @@ struct SceneRenderer::Impl {
     Mesh affineQuad2 = subdividedQuad(2);
     Mesh affineQuad4 = subdividedQuad(4);
     RenderTarget retro;
-    RenderTarget shadow;
-    std::unique_ptr<RenderTarget> cameraTarget;
+    RenderTarget shadow, focusShadow;
+    RenderTarget cameraTarget;
+    RenderTarget screenEffects;
     std::unique_ptr<ReflectionMap> reflectionMap;
     detail::PlanarReflectionPass planarReflections;
     mutable detail::SceneVisibility visibility;
@@ -78,13 +94,16 @@ struct SceneRenderer::Impl {
     };
     mutable std::vector<ParticleEntry> orderedParticles;
     detail::FrameLighting lighting;
-    mutable std::vector<unsigned int> viewUniformsReady;
-    mutable std::vector<unsigned int> environmentUniformsReady;
+    mutable detail::PointLighting visibleLights;
+    // Camera-dependent uniforms change once per view, including each reflected view.
+    mutable std::uint64_t viewId = 0;
+    std::uint64_t celShadedView = 0;
     mutable std::array<bool, 2> cloudUniformsReady{};
     std::array<float, 4> reflectionClipPlane = {0, 0, 0, 1};
     ScreenBounds skyViewBounds = {-1, -1, 1, 1};
     float skyProjectionAspect = 0;
     bool capturingReflections = false;
+    bool capturingReflectionGeometry = false;
     bool reflectionsReady = false;
     TextureSampler retroClamp;
     TextureSampler retroRepeat{true};
@@ -94,13 +113,15 @@ struct SceneRenderer::Impl {
     TextureSampler cloudSampler;
     RenderMode mode = RenderMode::Normal;
     Mat4 viewProjection;
-    Mat4 lightProjection;
+    Mat4 lightProjection, shadowCrop;
+    Vec2 shadowTexelDepth;
     Size renderSize;
 
     explicit Impl(RenderSettings config)
-        : settings(config), retro(config.retroSize, RenderTarget::Kind::ColorDepthAlpha),
+        : settings(config),
           shadow({config.shadows ? config.shadowMapSize : 1, config.shadows ? config.shadowMapSize : 1},
-                 RenderTarget::Kind::Shadow), planarReflections(config) {
+                 RenderTarget::Kind::Shadow),
+          planarReflections(config) {
         // The supplied panorama need not have matching left/right edges. Its
         // mirrored horizontal wrap joins its edges; the horizon/pole stay clamped.
         // Keep the sampler's nearest-neighbor filtering and use only the source level.
@@ -111,10 +132,8 @@ struct SceneRenderer::Impl {
 
     void color(int location, Color value) const { state.uniform3f(location, value.r, value.g, value.b); }
     void texture(int location, unsigned int id, int unit = 0) const {
-        state.activeTexture(GL_TEXTURE0 + unit);
-        state.bindTexture(GL_TEXTURE_2D, id);
+        state.bindTexture(unit, GL_TEXTURE_2D, id);
         state.uniform1i(location, unit);
-        state.activeTexture(GL_TEXTURE0);
     }
     bool psx() const { return mode == RenderMode::Psx; }
     float panoramaOffset(const Scene& scene) const {
@@ -123,17 +142,17 @@ struct SceneRenderer::Impl {
         // offset small without introducing a seam or tying motion to frame rate.
         return std::isfinite(offset) ? static_cast<float>(std::fmod(offset, 2.0)) : 0;
     }
-    void cloudSky(const detail::CloudSkyUniforms& p, const Scene& scene, bool allow = true) const {
-        const bool enabled = allow && scene.sky.hasTexturedClouds();
+    void cloudSky(const detail::CloudSkyUniforms& p, const Scene& scene) const {
+        const bool enabled = lighting.texturedClouds;
         state.uniform1i(p.enabled, enabled);
         // Every view in a frame shares these directional sky settings. Upload
         // them once per program, rather than again for every reflected facade.
         auto& ready = cloudUniformsReady[&p == &programs.sky.clouds ? 0 : 1];
-        if (ready) {
+        if (!enabled || ready) {
             return;
         }
         ready = true;
-        const auto palette = scene.sky.palette();
+        const auto& palette = lighting.palette;
         color(p.topColor, palette.top);
         color(p.horizonColor, palette.horizon);
         color(p.cloudTint, palette.cloudTint);
@@ -143,20 +162,20 @@ struct SceneRenderer::Impl {
         state.uniform1ui(p.seed, scene.sky.layoutSeed);
         state.uniform1f(p.time, std::isfinite(scene.time) ? scene.time : 0);
         const auto& stars = scene.sky.stars;
-        const float starFade = smoothTransition(.6f, .95f, finiteRange(scene.sky.nightBlend, 0, 1));
+        const float starFade = smoothstep(.6f, .95f, finiteRange(scene.sky.nightBlend, 0, 1));
         state.uniform4f(p.stars, finiteRange(stars.density, 0, 1),
                         radians(finiteRange(stars.sizeDegrees, .01f, .5f, .11f)), finiteRange(stars.brightness, 0, 1),
                         starFade);
         state.uniform2f(p.twinkle, finiteRange(stars.twinkleSpeed, 0, 10), finiteRange(stars.twinkleStrength, 0, 1));
         const auto& moon = scene.sky.moon;
-        const bool moonPresent = scene.sky.hasTexturedClouds() && moon.texture && moon.texture->id();
+        const bool moonPresent = lighting.texturedClouds && moon.texture && moon.texture->id();
         texture(p.moonTexture, moonPresent ? moon.texture->id() : 0, 12);
         state.bindSampler(12, moonPresent ? cloudSampler.id() : 0);
         const Vec3 moonDirection = normalize(moon.direction);
         state.uniform3f(p.moonDirection, moonDirection.x, moonDirection.y, moonDirection.z);
         const float moonWidth = std::tan(radians(finiteRange(moon.sizeDegrees, .1f, 30, 6.5f)) * .5f);
         state.uniform2f(p.moonSize, moonWidth, moonWidth / (moonPresent ? moon.texture->aspect() : 1));
-        const float moonFade = moonPresent ? smoothTransition(.5f, .9f, finiteRange(scene.sky.nightBlend, 0, 1)) : 0;
+        const float moonFade = moonPresent ? smoothstep(.5f, .9f, finiteRange(scene.sky.nightBlend, 0, 1)) : 0;
         state.uniform3f(p.moonLight, moonFade, finiteRange(moon.brightness, 0, 3, 1.35f),
                         finiteRange(moon.glowStrength, 0, 1, .16f));
         for (std::size_t index = 0; index < scene.sky.texturedClouds.size(); ++index) {
@@ -173,21 +192,30 @@ struct SceneRenderer::Impl {
             const float elevation =
                 std::isfinite(layer.elevationDegrees) ? std::clamp(layer.elevationDegrees, 0.0f, 90.0f) : 7;
             const float aspect = present ? layer.texture->aspect() : 1;
-            state.uniform4f(p.layouts[index], width / 360, spacing / 360, radians(elevation), radians(width / aspect));
+            const float height = radians(width / aspect);
+            const float elevationScatter = radians(finiteRange(layer.elevationScatterDegrees, 0, 30));
+            const float sizeVariation = finiteRange(layer.sizeVariation, 0, .5f);
+            state.uniform4f(p.layouts[index], width / 360, spacing / 360, radians(elevation), height);
             const double offset = static_cast<double>(scene.time) * layer.scrollSpeed + layer.offset;
             // Each slot now has its own identity; wrap a full turn rather than repeating one slot's artwork.
             const float phase = std::isfinite(offset) ? static_cast<float>(std::fmod(offset, 1.0)) : 0;
             const float opacity = present && std::isfinite(layer.opacity) ? std::clamp(layer.opacity, 0.0f, 1.0f) : 0;
             state.uniform2f(p.settings[index], phase, opacity);
-            state.uniform4f(p.variation[index], finiteRange(layer.horizontalScatter, 0, .45f),
-                            radians(finiteRange(layer.elevationScatterDegrees, 0, 30)),
-                            finiteRange(layer.sizeVariation, 0, .5f), finiteRange(layer.curvature, 0, .4f));
+            state.uniform4f(p.variation[index], finiteRange(layer.horizontalScatter, 0, .45f), elevationScatter,
+                            sizeVariation, finiteRange(layer.curvature, 0, .4f));
             state.uniform2f(p.warp[index], finiteRange(layer.warpStrength, 0, .12f),
                             finiteRange(layer.warpSpeed, 0, 5));
+            const float maxCenter = std::clamp(radians(elevation) + elevationScatter, .025f, 1.25f);
+            const float maxHalfWidth = std::clamp(radians(width) * .5f * (1 + sizeVariation), .001f, 1.3f);
+            const float maxHalfHeight = std::clamp(height * .5f * (1 + sizeVariation), .001f, 1.3f);
+            // Match the padded UV rectangle used before deforming the cloud artwork.
+            const float top = std::min(kPi * .5f, maxCenter + std::atan(1.4f * std::tan(maxHalfHeight)));
+            state.uniform2f(p.bounds[index], 1.5f * maxHalfWidth / std::max(std::cos(maxCenter), .25f) + .0001f,
+                            std::sin(top) + .0001f);
         }
     }
     void clearSkyColor(const Scene& scene) const {
-        const Color horizon = scene.sky.hasTexturedClouds() ? scene.sky.palette().horizon : scene.sky.bottom;
+        const Color horizon = lighting.texturedClouds ? lighting.palette.horizon : scene.sky.bottom;
         glClearColor(horizon.r, horizon.g, horizon.b, 1);
     }
     bool distanceFog() const { return psx() && settings.psxDistanceFog; }
@@ -218,53 +246,53 @@ struct SceneRenderer::Impl {
         texture(program.texture, asset.id());
         state.bindSampler(0, psx() ? (asset.repeats() ? retroRepeat.id() : retroClamp.id()) : 0);
     }
-    template <class Program> void psxMinification(const Program& program, const Quad& command) const {
+    void psxMinification(const detail::TexturedProgram& program, const Quad& command) const {
         const float bias = command.psxMinificationLodBias.value_or(0);
         state.uniform1i(program.textureRepeat, command.texture->repeats());
         state.uniform1i(program.maxTextureLod, command.texture->maxMipLevel());
         state.uniform1i(program.psxMinification, psx() && command.psxMinificationLodBias && std::isfinite(bias));
         state.uniform1f(program.psxLodBias, std::isfinite(bias) ? std::clamp(bias, -2.0f, 2.0f) : 0);
     }
-    Color fogColor(const Scene& scene) const {
-        if (settings.psxFogFollowsSky && scene.sky.hasTexturedClouds()) {
-            return scene.sky.palette().horizon;
-        }
-        const float night = std::floor(std::clamp(scene.sky.nightBlend, 0.0f, 1.0f) * 4.0f + 0.5f) / 4.0f;
-        const Color day = settings.psxFogFollowsSky ? scene.sky.bottom : settings.psxFogColor;
-        const Color dark = settings.psxFogFollowsSky ? Color{.38f, .31f, .40f} : settings.psxNightFogColor;
-        return {day.r * (1 - night) + dark.r * night, day.g * (1 - night) + dark.g * night,
-                day.b * (1 - night) + dark.b * night};
-    }
     template <class Program> void lit(const Program& program, const Mat4& model, const Scene& scene) const {
         state.bindProgram(program.shader.id());
         matrix(program.mvp, multiply(viewProjection, model));
         matrix(program.model, model);
-        if (std::find(viewUniformsReady.begin(), viewUniformsReady.end(), program.shader.id()) !=
-            viewUniformsReady.end()) {
+        if (program.lastView == viewId)
             return;
-        }
-        viewUniformsReady.push_back(program.shader.id());
+        program.lastView = viewId;
         matrix(program.lightViewProj, lightProjection);
         texture(program.shadowMap, shadow.texture(), 1);
+        texture(program.focusMap, focusShadow.texture(), 14);
+        const auto& crop = shadowCrop.values;
+        state.uniform4f(program.shadowFocus, crop[0], crop[5], crop[12], crop[13]);
+        state.uniform2f(program.shadowTexelDepth, shadowTexelDepth.x, shadowTexelDepth.y);
+        state.uniform1f(program.celShadingStrength, viewId == celShadedView ? settings.celShadingStrength : 0.f);
         state.uniform1f(program.shadowDitherStrength, psx() ? settings.retroDitherStrength : 0);
         state.uniform1i(program.ditheredShadows, psx() && settings.psxDitheredShadows);
         state.uniform1f(program.ditheredShadowDarkness, settings.psxDitheredShadowDarkness);
-        color(program.fogColor, fogColor(scene));
+        color(program.fogColor, lighting.fogColor);
         snap(program);
+        if constexpr (requires { program.sunDir; }) {
+            const auto sun = lighting.sunDirection;
+            state.uniform3f(program.sunDir, sun.x, sun.y, sun.z);
+        }
+        if constexpr (requires { program.vertexLighting; }) {
+            state.uniform1f(program.ambient, scene.light.ambient);
+            state.uniform1i(program.vertexLighting, psx());
+        }
+        if constexpr (requires { program.time; })
+            state.uniform1f(program.time, scene.time);
         if constexpr (requires { program.pointLights; }) {
-            state.uniform1i(program.pointLights.count, lighting.pointCount);
-            if (lighting.pointCount > 0) {
-                glUniform4fv(program.pointLights.positions, lighting.pointCount, lighting.pointPositions.data());
-                glUniform3fv(program.pointLights.radiance, lighting.pointCount, lighting.pointRadiance.data());
+            materialEnvironment(program, scene);
+            const auto& lights = capturingReflections || viewId == celShadedView ? visibleLights : lighting.points;
+            state.uniform1i(program.pointLights.count, lights.count);
+            if (lights.count > 0) {
+                glUniform4fv(program.pointLights.positions, lights.count, lights.positions.data());
+                glUniform3fv(program.pointLights.radiance, lights.count, lights.radiance.data());
             }
         }
     }
-    template <class Program> void sunlight(const Program& program, const DirectionalLight& light) const {
-        const Vec3 sun = normalize(light.direction);
-        state.uniform3f(program.sunDir, sun.x, sun.y, sun.z);
-        state.uniform1f(program.ambient, light.ambient);
-    }
-    template <class Program> void materialFinish(const Program& p, const SurfaceMaterial& material) const {
+    void materialFinish(const detail::SurfaceProgram& p, const SurfaceMaterial& material) const {
         const auto factor = [](float value, float fallback) {
             return std::isfinite(value) ? std::clamp(value, 0.0f, 1.0f) : fallback;
         };
@@ -277,7 +305,8 @@ struct SceneRenderer::Impl {
     template <class Program> void materialMaps(const Program& p, const MaterialTextures& maps) const {
         const auto& u = p.maps;
         const auto bind = [&](int location, int present, int maxLod, const Texture* image, int unit) {
-            const bool enabled = image && image->id() && (settings.materialDetail || unit == 2 || unit == 5);
+            const bool enabled = image && image->id() &&
+                                 ((settings.materialDetail && !capturingReflectionGeometry) || unit == 2 || unit == 5);
             texture(location, enabled ? image->id() : 0, unit);
             state.bindSampler(unit,
                               enabled && psx() ? (image->repeats() ? materialRepeat.id() : materialClamp.id()) : 0);
@@ -296,59 +325,87 @@ struct SceneRenderer::Impl {
         state.uniform1f(u.occlusionStrength,
                         std::isfinite(maps.occlusionStrength) ? std::clamp(maps.occlusionStrength, 0.0f, 1.0f) : 0);
     }
-    template <class Program> void materialEnvironment(const Program& p, const Scene& scene) const {
-        if (std::find(environmentUniformsReady.begin(), environmentUniformsReady.end(), p.shader.id()) !=
-            environmentUniformsReady.end()) {
-            return;
-        }
-        environmentUniformsReady.push_back(p.shader.id());
-        const auto sun = lighting.sunDirection;
-        state.uniform3f(p.sunDir, sun.x, sun.y, sun.z);
+    void materialEnvironment(const detail::SurfaceProgram& p, const Scene& scene) const {
         state.uniform3f(p.cameraPosition, scene.camera.position.x, scene.camera.position.y, scene.camera.position.z);
         color(p.skyColor, lighting.skyRadiance);
         color(p.horizonRadiance, lighting.horizonRadiance);
         color(p.hazeColor, lighting.hazeColor);
         color(p.sunColor, lighting.sunRadiance);
     }
-    void beginMaterial(const Mat4& model, const Scene& scene, const SurfaceMaterial& finish, bool quadSurface = false,
-                       bool modelSurface = false) const {
+    enum class SurfaceKind { Quad, Cube, Model };
+    void beginMaterial(SurfaceKind kind, const Mat4& model, const Scene& scene,
+                       const SurfaceMaterial& finish = {}) const {
         const auto& p = programs.material;
         lit(p, model, scene);
-        materialEnvironment(p, scene);
-        materialFinish(p, finish);
-        state.uniform1f(p.ambient, scene.light.ambient);
-        state.uniform1i(p.vertexLighting, mode != RenderMode::Normal);
-        state.uniform1f(p.time, scene.time);
-        state.uniform1i(p.quad, quadSurface);
+        state.uniform1i(p.quad, kind == SurfaceKind::Quad);
         state.uniform1i(p.skin.enabled, false);
-        state.uniform1i(p.colorIsLinear, modelSurface);
-        if (!quadSurface) {
+        state.uniform1i(p.colorIsLinear, kind == SurfaceKind::Model);
+        if (kind != SurfaceKind::Quad) {
             state.uniform1i(p.psxMinification, false);
             state.uniform2f(p.texScale, 1, 1);
             state.uniform2f(p.texOffset, 0, 0);
             state.uniform1f(p.lod, -1);
             state.uniform1i(p.receivesShadow, true);
-            state.uniform1f(p.alpha, 1);
             state.uniform1f(p.haze, 0);
             state.uniform1f(p.heat, 0);
         }
-        if (!modelSurface) {
+        if (kind != SurfaceKind::Model) {
+            state.uniform1i(p.smoothShadows, false);
+            materialFinish(p, finish);
             state.uniform1f(p.baseAlpha, 1);
             state.uniform3f(p.emissiveFactor, 0, 0, 0);
             state.uniform1i(p.hasEmissiveTexture, false);
-            if (!quadSurface) {
+            if (kind == SurfaceKind::Cube) {
+                state.uniform1f(p.alpha, 1);
                 state.uniform1i(p.hasTexture, false);
                 state.uniform1f(p.affine, 0);
                 state.uniform1f(p.alphaCutoff, 0);
                 state.uniform1i(p.doubleSided, false);
+                state.uniform1i(p.silhouetteOutline, false);
             }
         }
+    }
+    void drawShadowMap(const Scene& scene, const RenderTarget& target, const Mat4& projection) {
+        target.bind();
+        glClear(GL_DEPTH_BUFFER_BIT);
+        viewProjection = projection;
+        visibility.setView(projection);
+        for (std::size_t i = 0; i < scene.objects.size(); ++i) {
+            // Sprite meshes can include authored extrusion beyond their unit quad.
+            if (std::holds_alternative<Sprite>(scene.objects[i]) || visibility.objectVisible(i)) {
+                std::visit([this](const auto& item) { cast(item); }, scene.objects[i]);
+            }
+        }
+    }
+    void drawShadows(const Scene& scene) {
+        const auto& volume = scene.light.shadow;
+        lightProjection = scene.light.viewProjection();
+        shadowTexelDepth = {};
+        if (!settings.shadows)
+            return;
+
+        const int size = settings.shadowMapSize;
+        const float depthScale = 2.f / (volume.farPlane - volume.nearPlane);
+        shadowTexelDepth.x = depthScale * std::max(volume.halfWidth, volume.halfHeight) / size;
+        const int focusSize = size / 2;
+        const float extent = volume.focusHalfExtent;
+        if (focusSize > 0 && extent > 0 && std::isfinite(extent)) {
+            if (focusShadow.size().width != focusSize)
+                focusShadow = RenderTarget({focusSize, focusSize}, RenderTarget::Kind::Shadow);
+            // Crop XY only. Both maps keep the full caster depth range, including offscreen buildings.
+            const auto center = transformPoint(lightProjection, volume.focusCenter);
+            shadowCrop = multiply(scale({volume.halfWidth / extent, volume.halfHeight / extent, 1}),
+                                  translation({-center.x, -center.y, 0}));
+            shadowTexelDepth.y = depthScale * extent / focusSize;
+            drawShadowMap(scene, focusShadow, multiply(shadowCrop, lightProjection));
+        }
+        drawShadowMap(scene, shadow, lightProjection);
     }
     void shadowDraw(const Mat4& model, unsigned int textureId = 0, float opacity = 1, float alphaCutoff = .1f,
                     bool modelMesh = false, Vec2 texScale = {1, 1}, Vec2 texOffset = {}, float baseAlpha = 1) const {
         const auto& p = programs.shadow;
         state.bindProgram(p.shader.id());
-        matrix(p.mvp, multiply(lightProjection, model));
+        matrix(p.mvp, multiply(viewProjection, model));
         state.uniform1i(p.skin.enabled, false);
         state.uniform1i(p.textured, textureId != 0);
         state.uniform1f(p.opacity, opacity);
@@ -384,9 +441,8 @@ struct SceneRenderer::Impl {
                    : command.transform;
     }
     void cast(const ModelInstance& command) const {
-        if (!command.model) {
+        if (!command.model)
             return;
-        }
         const auto* pose = command.pose ? command.pose : command.model->bindPose();
         const auto& primitives = command.model->primitives();
         for (std::size_t i = 0; i < primitives.size(); ++i) {
@@ -405,131 +461,119 @@ struct SceneRenderer::Impl {
         shadowDraw(command.model, command.texture->id());
         (command.profile ? *command.profile : quad).draw();
     }
-    void draw(const Quad& command, const Scene& scene) const {
-        const Vec3 normal = normalize(command.normal);
-        const float ambient = scene.light.ambientForNormal(normal);
-        const float light = command.receivesShadow ? scene.light.lightForNormal(normal) : 1.0f;
-        if (command.pbrSurface && !command.skyscraperWindows && !command.buildingSurface) {
-            const auto& p = programs.material;
-            beginMaterial(command.model, scene, command.surfaceMaterial, true);
-            materialMaps(p, command.materialTextures);
-            state.uniform3f(p.faceNormal, normal.x, normal.y, normal.z);
-            color(p.color, command.color);
-            state.uniform1i(p.hasTexture, command.texture != nullptr);
+    void bindQuad(const detail::TexturedProgram& p, const Quad& command) const {
+        if (command.texture) {
+            surfaceTexture(p, *command.texture);
+            psxMinification(p, command);
+        } else {
             state.uniform1i(p.psxMinification, false);
-            state.uniform1f(p.lod, mode != RenderMode::Normal && command.texture ? 0 : -1);
-            if (command.texture) {
-                surfaceTexture(p, *command.texture);
-                psxMinification(p, command);
-                // Use the pixel's UV footprint in Normal mode; a single rounded
-                // LOD for an entire curved segment loses near asphalt detail.
-            }
-            state.uniform2f(p.texScale, command.textureScale.x, command.textureScale.y);
-            state.uniform2f(p.texOffset, command.textureOffset.x, command.textureOffset.y);
-            state.uniform1i(p.receivesShadow, command.receivesShadow);
-            state.uniform1f(p.alpha, command.opacity);
-            state.uniform1f(p.alphaCutoff, command.alphaCutoff);
-            state.uniform1i(p.doubleSided, command.doubleSided);
-            state.uniform1f(p.haze, std::clamp(command.haze, 0.0f, 1.0f));
-            state.uniform1f(p.affine, affineStrength(command.affineStrength));
-            state.uniform1f(p.heat, mode == RenderMode::Normal ? command.heat : 0);
-            surfaceMesh(command).draw();
+        }
+        // Normal mode uses the local UV footprint. PSX starts at the base mip level.
+        state.uniform1f(p.lod, psx() && command.texture ? 0 : -1);
+        state.uniform2f(p.texScale, command.textureScale.x, command.textureScale.y);
+        state.uniform2f(p.texOffset, command.textureOffset.x, command.textureOffset.y);
+        state.uniform1i(p.receivesShadow, command.receivesShadow);
+        state.uniform1f(p.alpha, command.opacity);
+        state.uniform1f(p.alphaCutoff, command.alphaCutoff);
+        state.uniform1f(p.affine, affineStrength(command.affineStrength));
+        color(p.color, command.color);
+    }
+    void bindWindows(const Quad& command, const Scene& scene) const {
+        const auto& p = programs.skyscraper;
+        state.uniform1i(p.hasWindows, command.skyscraperWindows);
+        state.uniform1f(p.windowRoughness, std::clamp(command.windowMaterial.roughness, 0.0f, 1.0f));
+        state.uniform1f(p.windowReflectivity, std::clamp(command.windowMaterial.reflectivity, 0.0f, 1.0f));
+        state.uniform1f(p.windowReflectance, std::isfinite(command.windowMaterial.reflectance)
+                                                 ? std::clamp(command.windowMaterial.reflectance, 0.0f, 1.0f)
+                                                 : 0);
+        state.uniform1f(p.windowBackingTint, std::isfinite(command.windowMaterial.backingTint)
+                                                 ? std::clamp(command.windowMaterial.backingTint, 0.0f, 1.0f)
+                                                 : 0);
+        // Unit 6 is distinct from albedo, shadow and linear material data.
+        state.uniform1i(p.worldReflection, 6);
+        if (capturingReflections || !settings.worldReflectionMapSize || !detail::reflectsWorld(command)) {
+            state.uniform1i(p.hasWorldReflection, false);
+            state.uniform1i(p.hasPlanarReflection, false);
+            state.uniform1i(p.hasSkyPanorama, false);
+            state.uniform1i(p.clouds.enabled, false);
             return;
         }
-        if (command.texture) {
-            if (command.skyscraperWindows || command.buildingSurface) {
-                const auto& p = programs.skyscraper;
-                lit(p, command.model, scene);
-                surfaceTexture(p, *command.texture);
-                psxMinification(p, command);
-                color(p.color, command.color);
-                state.uniform3f(p.faceNormal, normal.x, normal.y, normal.z);
-                materialEnvironment(p, scene);
-                state.uniform1i(p.hasWindows, command.skyscraperWindows);
-                state.uniform1f(p.haze, std::clamp(command.haze, 0.0f, 1.0f));
-                state.uniform1f(p.windowRoughness, std::clamp(command.windowMaterial.roughness, 0.0f, 1.0f));
-                state.uniform1f(p.windowReflectivity, std::clamp(command.windowMaterial.reflectivity, 0.0f, 1.0f));
-                materialFinish(p, command.surfaceMaterial);
-                materialMaps(p, command.materialTextures);
-                // Unit 6 is distinct from albedo, shadow and linear material data.
-                const bool worldReflection =
-                    reflectionsReady && !capturingReflections && command.windowMaterial.worldReflections;
-                state.activeTexture(GL_TEXTURE6);
-                state.bindTexture(GL_TEXTURE_CUBE_MAP, worldReflection ? reflectionMap->texture() : 0);
-                state.bindSampler(6, 0);
-                state.uniform1i(p.worldReflection, 6);
-                state.uniform1i(p.hasWorldReflection, worldReflection);
-                state.uniform1f(p.worldReflectionMaxLod, worldReflection ? reflectionMap->maxMipLevel() : 0);
-                state.activeTexture(GL_TEXTURE0);
-                const auto planar = capturingReflections ? std::optional<detail::PlanarReflectionBinding>{}
-                                                         : planarReflections.binding(command, scene.camera.position);
-                texture(p.planarReflection, planar ? planar->texture : 0, 7);
-                state.bindSampler(7, 0);
-                state.uniform1i(p.hasPlanarReflection, planar.has_value());
-                state.uniform1f(p.planarReflectionStrength, planar ? planar->strength : 0);
-                matrix(p.planarReflectionViewProjection, planar ? planar->viewProjection : identity());
-                state.uniform2f(p.planarReflectionTextureScale, planar ? planar->textureScale.x : 1,
-                                planar ? planar->textureScale.y : 1);
-                state.uniform1f(p.planarReflectionMaxLod, planar ? planar->maxLod : 0);
-                state.uniform1f(p.windowReflectance, std::isfinite(command.windowMaterial.reflectance)
-                                                         ? std::clamp(command.windowMaterial.reflectance, 0.0f, 1.0f)
-                                                         : 0);
-                state.uniform1f(p.windowBackingTint, std::isfinite(command.windowMaterial.backingTint)
-                                                         ? std::clamp(command.windowMaterial.backingTint, 0.0f, 1.0f)
-                                                         : 0);
-                const auto* panorama = scene.sky.panorama;
-                const bool skyReflection = !capturingReflections && settings.worldReflectionMapSize &&
-                                           command.windowMaterial.worldReflections && panorama && panorama->id();
-                texture(p.panorama, skyReflection ? panorama->id() : 0, 8);
-                state.bindSampler(8, skyReflection ? panoramaSampler.id() : 0);
-                state.uniform1f(p.panoramaOffset, panoramaOffset(scene));
-                state.uniform1i(p.hasSkyPanorama, skyReflection);
-                state.uniform1f(p.skyPanoramaNight,
-                                std::floor(std::clamp(scene.sky.nightBlend, 0.0f, 1.0f) * 4 + .5f) / 4);
-                cloudSky(p.clouds, scene,
-                         !capturingReflections && settings.worldReflectionMapSize &&
-                             command.windowMaterial.worldReflections);
-                state.uniform1i(p.receivesShadow, command.receivesShadow);
-                state.uniform2f(p.texScale, command.textureScale.x, command.textureScale.y);
-                state.uniform2f(p.texOffset, command.textureOffset.x, command.textureOffset.y);
-                state.uniform2f(p.facadeVerticalRange, command.facadeVerticalRange.x, command.facadeVerticalRange.y);
-                state.uniform1f(p.lod, mode != RenderMode::Normal ? 0 : -1);
-                state.uniform1f(p.ambientLight, ambient);
-                state.uniform1f(p.alpha, command.opacity);
-                state.uniform1f(p.alphaCutoff, command.alphaCutoff);
-                state.uniform1f(p.affine, affineStrength(command.affineStrength));
-            } else {
-                const auto& p = programs.road;
-                lit(p, command.model, scene);
-                surfaceTexture(p, *command.texture);
-                psxMinification(p, command);
-                color(p.color, command.color);
-                state.uniform1i(p.receivesShadow, command.receivesShadow);
-                state.uniform2f(p.texScale, command.textureScale.x, command.textureScale.y);
-                state.uniform2f(p.texOffset, command.textureOffset.x, command.textureOffset.y);
-                state.uniform1f(p.lod, mode != RenderMode::Normal ? 0 : -1);
-                state.uniform1f(p.light, light);
-                state.uniform1f(p.ambientLight, ambient);
-                state.uniform1f(p.alpha, command.opacity);
-                state.uniform1f(p.alphaCutoff, command.alphaCutoff);
-                state.uniform1f(p.time, scene.time);
-                state.uniform1f(p.heat, mode != RenderMode::Normal ? 0 : command.heat);
-                state.uniform1f(p.affine, affineStrength(command.affineStrength));
-            }
+        const bool worldReflection = reflectionsReady;
+        state.bindTexture(6, GL_TEXTURE_CUBE_MAP, worldReflection ? reflectionMap->texture() : 0);
+        state.bindSampler(6, 0);
+        state.uniform1i(p.hasWorldReflection, worldReflection);
+        state.uniform1f(p.worldReflectionMaxLod, worldReflection ? reflectionMap->maxMipLevel() : 0);
+        const auto planar = planarReflections.binding(command, scene.camera.position);
+        state.uniform1i(p.hasPlanarReflection, planar.has_value());
+        if (planar) {
+            const auto bindImage = [&](const detail::PlanarImageUniforms& uniforms,
+                                       const detail::PlanarReflectionImage& image, int unit) {
+                texture(uniforms.texture, image.texture, unit);
+                state.bindSampler(unit, 0);
+                matrix(uniforms.viewProjection, image.viewProjection);
+                state.uniform2f(uniforms.textureScale, image.textureScale.x, image.textureScale.y);
+                state.uniform1f(uniforms.maxLod, image.maxLod);
+            };
+            bindImage(p.planarReflection, planar->image, 7);
+            if (planar->previous)
+                bindImage(p.previousPlanarReflection, *planar->previous, 13);
+            state.uniform1f(p.planarReflectionStrength, planar->strength);
+            state.uniform1f(p.planarReflectionTransition, planar->transition);
+        }
+        const auto* panorama = scene.sky.panorama;
+        const bool skyReflection = panorama && panorama->id();
+        texture(p.panorama, skyReflection ? panorama->id() : 0, 8);
+        state.bindSampler(8, skyReflection ? panoramaSampler.id() : 0);
+        state.uniform1f(p.panoramaOffset, panoramaOffset(scene));
+        state.uniform1i(p.hasSkyPanorama, skyReflection);
+        state.uniform1f(p.skyPanoramaNight, lighting.panoramaNight);
+        cloudSky(p.clouds, scene);
+    }
+    void draw(const Quad& command, const Scene& scene) const {
+        const Vec3 normal = normalize(command.normal);
+        const bool building = command.skyscraperWindows || command.buildingSurface;
+        if (command.pbrSurface && !building) {
+            const auto& p = programs.material;
+            beginMaterial(SurfaceKind::Quad, command.model, scene, command.surfaceMaterial);
+            bindQuad(p, command);
+            materialMaps(p, command.materialTextures);
+            state.uniform3f(p.faceNormal, normal.x, normal.y, normal.z);
+            state.uniform1i(p.hasTexture, command.texture != nullptr);
+            state.uniform1i(p.doubleSided, command.doubleSided);
+            state.uniform1f(p.haze, std::clamp(command.haze, 0.0f, 1.0f));
+            state.uniform1f(p.heat, psx() ? 0 : command.heat);
+        } else if (command.texture && building) {
+            const auto& p = programs.skyscraper;
+            lit(p, command.model, scene);
+            bindQuad(p, command);
+            materialFinish(p, command.surfaceMaterial);
+            materialMaps(p, command.materialTextures);
+            state.uniform3f(p.faceNormal, normal.x, normal.y, normal.z);
+            state.uniform1f(p.haze, std::clamp(command.haze, 0.0f, 1.0f));
+            state.uniform2f(p.facadeVerticalRange, command.facadeVerticalRange.x, command.facadeVerticalRange.y);
+            state.uniform1f(p.ambientLight, scene.light.ambientForNormal(normal));
+            bindWindows(command, scene);
+        } else if (command.texture) {
+            const auto& p = programs.road;
+            lit(p, command.model, scene);
+            bindQuad(p, command);
+            state.uniform1f(p.light, command.receivesShadow ? scene.light.lightForNormal(normal) : 1);
+            state.uniform1f(p.ambientLight, scene.light.ambientForNormal(normal));
+            state.uniform1f(p.heat, psx() ? 0 : command.heat);
         } else {
             const auto& p = programs.plain;
             lit(p, command.model, scene);
             color(p.color, command.color);
             state.uniform1f(p.alpha, command.opacity);
-            state.uniform1f(p.light, light);
-            state.uniform1f(p.ambientLight, ambient);
+            state.uniform1f(p.light, command.receivesShadow ? scene.light.lightForNormal(normal) : 1);
+            state.uniform1f(p.ambientLight, scene.light.ambientForNormal(normal));
             state.uniform1i(p.receivesShadow, command.receivesShadow);
         }
         surfaceMesh(command).draw();
     }
     void draw(const Cube& command, const Scene& scene) const {
         if (command.pbrSurface) {
-            beginMaterial(command.model, scene, command.surfaceMaterial);
+            beginMaterial(SurfaceKind::Cube, command.model, scene, command.surfaceMaterial);
             materialMaps(programs.material, {});
             color(programs.material.color, command.color);
             cube.draw();
@@ -537,71 +581,62 @@ struct SceneRenderer::Impl {
         }
         const auto& p = programs.cube;
         lit(p, command.model, scene);
-        sunlight(p, scene.light);
-        state.uniform1i(p.vertexLighting, mode != RenderMode::Normal);
         color(p.color, command.color);
         cube.draw();
     }
-    void draw(const ModelInstance& command, const Scene& scene) const {
-        if (!command.model) {
-            return;
-        }
+    void bindEmission(const Model::Material& material, float scale) const {
+        const auto& p = programs.material;
+        const auto& factor = material.emissiveFactor;
+        state.uniform3f(p.emissiveFactor, std::min(factor[0] * scale, 64.f), std::min(factor[1] * scale, 64.f),
+                        std::min(factor[2] * scale, 64.f));
+        const auto& map = material.emissive;
+        const bool enabled = scale > 0 && map.id();
+        state.uniform1i(p.hasEmissiveTexture, enabled);
+        texture(p.emissiveTexture, enabled ? map.id() : 0, 13);
+        state.bindSampler(13, enabled && psx() ? (map.repeats() ? retroRepeat.id() : retroClamp.id()) : 0);
+    }
+    template <class Program>
+    void drawPrimitives(const Program& p, const ModelInstance& command, const Scene& scene) const {
+        constexpr bool pbr = std::is_same_v<Program, detail::MaterialProgram>;
         const auto* pose = command.pose ? command.pose : command.model->bindPose();
         const auto& primitives = command.model->primitives();
-        if (command.pbrSurface) {
-            const auto& p = programs.material;
-            beginMaterial(command.transform, scene, SurfaceMaterial{}, false, true);
-            state.uniform1f(p.affine, affineStrength(settings.modelAffineStrength));
-            for (std::size_t i = 0; i < primitives.size(); ++i) {
-                const auto& primitive = primitives[i];
-                if (pose)
-                    lit(p, posedTransform(command, pose, i), scene);
-                usePose(p.skin, pose, i);
-                const auto& material = primitive.material;
-                materialFinish(p, command.materialOverride.value_or(material.surfaceMaterial));
-                materialMaps(p, material.textures());
-                const float emission =
-                    std::isfinite(command.emissiveScale) ? std::clamp(command.emissiveScale, 0.0f, 64.0f) : 0;
-                state.uniform3f(p.emissiveFactor, std::min(material.emissiveFactor[0] * emission, 64.0f),
-                                std::min(material.emissiveFactor[1] * emission, 64.0f),
-                                std::min(material.emissiveFactor[2] * emission, 64.0f));
-                const bool emissiveTexture = emission > 0 && material.emissive.id();
-                state.uniform1i(p.hasEmissiveTexture, emissiveTexture);
-                texture(p.emissiveTexture, emissiveTexture ? material.emissive.id() : 0, 13);
-                state.bindSampler(13, emissiveTexture && psx()
-                                          ? (material.emissive.repeats() ? retroRepeat.id() : retroClamp.id())
-                                          : 0);
-                state.uniform3f(p.color, material.baseColor[0], material.baseColor[1], material.baseColor[2]);
-                state.uniform1i(p.hasTexture, material.texture.id() != 0);
-                state.uniform1f(p.alphaCutoff, material.alphaCutoff);
-                const float opacity = std::isfinite(command.opacity) ? std::clamp(command.opacity, 0.0f, 1.0f) : 0;
-                state.uniform1f(p.alpha, opacity);
-                state.uniform1f(p.baseAlpha, material.baseColor[3] * opacity);
-                state.uniform1i(p.doubleSided, material.doubleSided);
-                surfaceTexture(p, material.texture);
-                primitive.mesh.draw();
-            }
-            return;
-        }
-        const auto& p = programs.model;
-        lit(p, command.transform, scene);
-        sunlight(p, scene.light);
-        state.uniform1i(p.vertexLighting, mode != RenderMode::Normal);
+        const float opacity = std::isfinite(command.opacity) ? std::clamp(command.opacity, 0.f, 1.f) : 0;
+        const float emission = std::isfinite(command.emissiveScale) ? std::clamp(command.emissiveScale, 0.f, 64.f) : 0;
         state.uniform1f(p.affine, affineStrength(settings.modelAffineStrength));
+        state.uniform1i(p.silhouetteOutline, command.silhouetteOutline);
+        state.uniform1i(p.smoothShadows, command.smoothShadows);
+        if constexpr (pbr)
+            state.uniform1f(p.alpha, opacity);
         for (std::size_t i = 0; i < primitives.size(); ++i) {
             const auto& primitive = primitives[i];
             if (pose)
                 lit(p, posedTransform(command, pose, i), scene);
             usePose(p.skin, pose, i);
             const auto& material = primitive.material;
-            state.uniform1f(p.hasTexture, material.texture.id() != 0);
+            if constexpr (pbr) {
+                materialFinish(p, command.materialOverride.value_or(material.surfaceMaterial));
+                materialMaps(p, material.textures());
+                bindEmission(material, emission);
+            }
+            state.uniform1i(p.hasTexture, material.texture.id() != 0);
             state.uniform1f(p.alphaCutoff, material.alphaCutoff);
-            const float opacity = std::isfinite(command.opacity) ? std::clamp(command.opacity, 0.0f, 1.0f) : 0;
             state.uniform1f(p.baseAlpha, material.baseColor[3] * opacity);
             state.uniform1i(p.doubleSided, material.doubleSided);
-            state.uniform3f(p.baseColor, material.baseColor[0], material.baseColor[1], material.baseColor[2]);
+            state.uniform3f(p.color, material.baseColor[0], material.baseColor[1], material.baseColor[2]);
             surfaceTexture(p, material.texture);
             primitive.mesh.draw();
+        }
+    }
+    void draw(const ModelInstance& command, const Scene& scene) const {
+        if (!command.model)
+            return;
+        if (command.pbrSurface) {
+            beginMaterial(SurfaceKind::Model, command.transform, scene);
+            drawPrimitives(programs.material, command, scene);
+        } else {
+            const auto& p = programs.model;
+            lit(p, command.transform, scene);
+            drawPrimitives(p, command, scene);
         }
     }
     void draw(const Sprite& command, const Scene& scene) const {
@@ -614,16 +649,18 @@ struct SceneRenderer::Impl {
         matrix(p.model, command.model);
         state.uniform1i(p.extruded, command.profile != nullptr);
         state.uniform1f(p.outlinePixels, command.outlinePixels);
-        const auto lightDirection = normalize(scene.light.direction);
+        const auto lightDirection = lighting.sunDirection;
         state.uniform3f(p.sunDir, lightDirection.x, lightDirection.y, lightDirection.z);
         snap(p);
-        color(p.fogColor, fogColor(scene));
+        color(p.fogColor, lighting.fogColor);
         state.uniform1f(p.affine, affineStrength(command.affineStrength));
         state.uniform1f(p.time, scene.time);
         state.uniform1f(p.spawnTime, command.spawnTime);
         color(p.rippleColor, command.rippleColor);
         state.uniform1f(p.aspect, command.aspect);
         state.uniform1f(p.opacity, std::isfinite(command.opacity) ? std::clamp(command.opacity, 0.0f, 1.0f) : 0);
+        state.uniform1f(p.iridescence,
+                        std::isfinite(command.iridescence) ? std::clamp(command.iridescence, 0.f, 1.f) : 0);
         surfaceTexture(p, *command.texture);
         if (psx()) {
             // Alpha marks dither eligibility in the retro target. Keep normal
@@ -636,7 +673,7 @@ struct SceneRenderer::Impl {
         }
     }
     void drawRippleShape(const Mat4& model, const SpriteOutline* shape, Color tint, float width, float opacity,
-                         float phase, float burstProgress = -1) const {
+                         float phase, float burstProgress = -1, float spectrum = 0) const {
         if (!shape || !shape->distanceField().id() || opacity <= 0 || width <= 0) {
             return;
         }
@@ -654,6 +691,7 @@ struct SceneRenderer::Impl {
         state.uniform1f(p.opacity, std::clamp(opacity, 0.0f, 1.0f));
         state.uniform1i(p.burst, burstProgress >= 0);
         state.uniform1f(p.burstProgress, std::max(burstProgress, 0.0f));
+        state.uniform1f(p.spectrum, std::clamp(spectrum, 0.0f, 1.0f));
         if (psx()) {
             // Sprite ripples and collection bursts also bypass color dithering.
             glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE, GL_ZERO, GL_ZERO);
@@ -665,11 +703,12 @@ struct SceneRenderer::Impl {
     }
     void drawRipple(const Sprite& sprite, const Scene& scene) const {
         const auto& ripple = sprite.ripple;
-        if (!std::isfinite(ripple.period) || ripple.period <= 0) {
+        if (!ripple.shape || !std::isfinite(ripple.period) || ripple.period <= 0) {
             return;
         }
         const float phase = std::fmod(std::max(scene.time - sprite.spawnTime, 0.0f), ripple.period) / ripple.period;
-        drawRippleShape(sprite.model, ripple.shape, sprite.rippleColor, ripple.widthPixels, ripple.opacity, phase);
+        drawRippleShape(sprite.model, ripple.shape, sprite.rippleColor, ripple.widthPixels, ripple.opacity, phase, -1,
+                        ripple.spectrum);
     }
     void draw(const SpriteBurst& burst, const Scene&) const {
         if (!std::isfinite(burst.progress) || burst.progress < 0 || burst.progress >= 1) {
@@ -692,7 +731,7 @@ struct SceneRenderer::Impl {
         color(sky.bottomColor, scene.sky.bottom);
         state.uniform1f(sky.time, scene.time);
         state.uniform1f(sky.nightBlend, scene.sky.nightBlend);
-        const Vec3 sunDirection = normalize(scene.light.direction);
+        const Vec3 sunDirection = lighting.sunDirection;
         state.uniform3f(sky.sunDir, sunDirection.x, sunDirection.y, sunDirection.z);
         state.uniform1f(sky.aspect, skyProjectionAspect > 0 ? skyProjectionAspect
                                                             : static_cast<float>(renderSize.width) / renderSize.height);
@@ -718,9 +757,17 @@ struct SceneRenderer::Impl {
         state.bindSampler(0, 0);
         glDepthMask(GL_TRUE);
     }
-    void drawReflectionWorld(const Scene& world, const Scene& camera) const {
+    bool visibleInView(const DrawCommand& command, std::size_t index, const Camera& camera) const {
+        if (!capturingReflections && std::holds_alternative<Sprite>(command))
+            return true; // The main camera retains the full authored sprite extrusion.
+        const auto* surface = std::get_if<Quad>(&command);
+        return visibility.objectVisible(index) &&
+               (!surface || !(surface->oneSided || (capturingReflections && surface->reflectionOneSided)) ||
+                dot(surface->normal, camera.position - surface->center()) > 0);
+    }
+    void drawVisibleObjects(const Scene& world, const Scene& camera) const {
         for (std::size_t i = 0; i < world.objects.size(); ++i) {
-            if (visibility.objectVisible(i)) {
+            if (visibleInView(world.objects[i], i, camera.camera)) {
                 std::visit([&](const auto& item) { draw(item, camera); }, world.objects[i]);
             }
         }
@@ -733,8 +780,9 @@ struct SceneRenderer::Impl {
         orderedParticles.reserve(world.particles.size());
         const auto forward = normalize(camera.camera.target - camera.camera.position);
         for (const auto& particle : world.particles) {
-            if (particle.opacity > .001f && visibility.surfaceVisible(particle)) {
-                orderedParticles.push_back({&particle, dot(center(particle) - camera.camera.position, forward)});
+            if (particle.opacity > .001f && visibility.surfaceVisible(particle) &&
+                (!capturingReflectionGeometry || !subpixelQuad(particle, viewProjection, renderSize))) {
+                orderedParticles.push_back({&particle, dot(particle.center() - camera.camera.position, forward)});
             }
         }
         // Preserve source order for equal depths without allocating a stable-sort buffer for every reflection.
@@ -755,15 +803,13 @@ struct SceneRenderer::Impl {
         }
     }
     void renderReflectionWorld(const Scene& world, const Scene& camera) const {
-        viewUniformsReady.clear();
-        environmentUniformsReady.clear();
+        ++viewId;
         visibility.setView(viewProjection, reflectionClipPlane);
-        if (world.sky.hasTexturedClouds() || (world.sky.panorama && world.sky.panorama->id())) {
-            // The authored sky is cheap enough to draw directly. Avoid drawing
-            // every opaque surface twice just to reject its background pixels.
-            background(camera);
+        visibleLights.selectVisible(lighting.points, visibility);
+        if (capturingReflectionGeometry) {
+            // The pane samples the authored sky at the current frame time.
             glEnable(GL_CLIP_DISTANCE0);
-            drawReflectionWorld(world, camera);
+            drawVisibleObjects(world, camera);
             drawParticles(world, camera);
             glDisable(GL_CLIP_DISTANCE0);
             return;
@@ -776,29 +822,22 @@ struct SceneRenderer::Impl {
         state.uniform1i(depth.receivesShadow, false);
         glEnable(GL_CLIP_DISTANCE0);
         glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+        const auto drawDepth = [&](const Mat4& model, const Mesh& mesh) {
+            matrix(depth.mvp, multiply(viewProjection, model));
+            matrix(depth.model, model);
+            mesh.draw();
+        };
         for (std::size_t i = 0; i < world.objects.size(); ++i) {
-            if (!visibility.objectVisible(i)) {
+            if (!visibleInView(world.objects[i], i, camera.camera)) {
                 continue;
             }
-            std::visit(
-                [&](const auto& item) {
-                    using T = std::decay_t<decltype(item)>;
-                    if constexpr (std::is_same_v<T, Quad> || std::is_same_v<T, Cube>) {
-                        if constexpr (std::is_same_v<T, Quad>) {
-                            if (item.opacity < 1 || item.alphaCutoff > 0) {
-                                return;
-                            }
-                        }
-                        matrix(depth.mvp, multiply(viewProjection, item.model));
-                        matrix(depth.model, item.model);
-                        if constexpr (std::is_same_v<T, Quad>) {
-                            quad.draw();
-                        } else {
-                            cube.draw();
-                        }
-                    }
-                },
-                world.objects[i]);
+            const auto& command = world.objects[i];
+            if (const auto* surface = std::get_if<Quad>(&command)) {
+                if (surface->opacity >= 1 && surface->alphaCutoff <= 0)
+                    drawDepth(surface->model, quad);
+            } else if (const auto* box = std::get_if<Cube>(&command)) {
+                drawDepth(box->model, cube);
+            }
         }
         glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
         glDisable(GL_CLIP_DISTANCE0);
@@ -807,7 +846,7 @@ struct SceneRenderer::Impl {
         background(camera);
         glDepthRange(0, 1);
         glEnable(GL_CLIP_DISTANCE0);
-        drawReflectionWorld(world, camera);
+        drawVisibleObjects(world, camera);
         drawParticles(world, camera);
         glDisable(GL_CLIP_DISTANCE0);
         glDepthFunc(GL_LESS);
@@ -816,14 +855,13 @@ struct SceneRenderer::Impl {
         reflectionsReady = false;
         // Authored skies are sampled directly by distant panes. Only local
         // planar views render geometry; no six-face sky/world bake is needed.
-        if (!settings.worldReflectionMapSize || scene.sky.hasTexturedClouds() ||
+        if (!settings.worldReflectionMapSize || lighting.texturedClouds ||
             (scene.sky.panorama && scene.sky.panorama->id())) {
             return;
         }
         const bool hasGlass = std::any_of(scene.objects.begin(), scene.objects.end(), [](const auto& object) {
             const auto* surface = std::get_if<Quad>(&object);
-            return surface && surface->texture && surface->opacity > 0 && surface->windowMaterial.worldReflections &&
-                   (surface->skyscraperWindows || (surface->buildingSurface && surface->materialTextures.glass));
+            return surface && detail::reflectsWorld(*surface);
         });
         if (!hasGlass) {
             return;
@@ -836,7 +874,6 @@ struct SceneRenderer::Impl {
         Scene probe;
         probe.camera = scene.camera;
         probe.light = scene.light;
-        probe.pointLights = scene.pointLights;
         probe.sky = scene.sky;
         probe.time = scene.time;
         probe.camera.position = scene.reflectionProbePosition.value_or(scene.camera.position);
@@ -848,10 +885,8 @@ struct SceneRenderer::Impl {
         mode = RenderMode::Normal;
         renderSize = {reflectionMap->faceSize(), reflectionMap->faceSize()};
         capturingReflections = true;
-        state.activeTexture(GL_TEXTURE6);
-        state.bindTexture(GL_TEXTURE_CUBE_MAP, 0);
+        state.bindTexture(6, GL_TEXTURE_CUBE_MAP, 0);
         state.bindSampler(6, 0);
-        state.activeTexture(GL_TEXTURE0);
         constexpr Vec3 directions[] = {{1, 0, 0}, {-1, 0, 0}, {0, 1, 0}, {0, -1, 0}, {0, 0, 1}, {0, 0, -1}};
         constexpr Vec3 up[] = {{0, -1, 0}, {0, -1, 0}, {0, 0, 1}, {0, 0, -1}, {0, -1, 0}, {0, -1, 0}};
         for (int face = 0; face < 6; ++face) {
@@ -873,23 +908,21 @@ struct SceneRenderer::Impl {
         capturingReflections = false;
         reflectionsReady = true;
     }
-    void capturePlanarReflections(const Scene& scene) {
-        const detail::ReflectionFrame frame{viewProjection, renderSize, mode};
-        state.activeTexture(GL_TEXTURE6);
-        state.bindTexture(GL_TEXTURE_CUBE_MAP, 0);
-        state.activeTexture(GL_TEXTURE7);
-        state.bindTexture(GL_TEXTURE_2D, 0);
-        state.bindSampler(7, 0);
-        state.activeTexture(GL_TEXTURE0);
+    void capturePlanarReflections(const Scene& scene, Size drawable) {
+        const detail::ReflectionFrame frame{viewProjection, renderSize, mode, drawable};
         const auto views = planarReflections.update(scene, frame, state);
         if (views.empty()) {
             return;
         }
         mode = RenderMode::Normal;
         capturingReflections = true;
+        capturingReflectionGeometry = lighting.texturedClouds || (scene.sky.panorama && scene.sky.panorama->id());
+        glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+        state.bindTexture(6, GL_TEXTURE_CUBE_MAP, 0);
+        state.bindTexture(7, GL_TEXTURE_2D, 0);
+        state.bindSampler(7, 0);
         Scene reflected;
         reflected.light = scene.light;
-        reflected.pointLights = scene.pointLights;
         reflected.sky = scene.sky;
         reflected.time = scene.time;
         for (const auto& view : views) {
@@ -901,7 +934,10 @@ struct SceneRenderer::Impl {
             skyProjectionAspect = view.aspect;
             view.target->bind();
             glViewport(0, 0, renderSize.width, renderSize.height);
-            clearSkyColor(scene);
+            if (capturingReflectionGeometry)
+                glClearColor(0, 0, 0, 0);
+            else
+                clearSkyColor(scene);
             glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
             renderReflectionWorld(scene, reflected);
             view.target->generateMipmaps();
@@ -914,6 +950,8 @@ struct SceneRenderer::Impl {
         skyViewBounds = {-1, -1, 1, 1};
         skyProjectionAspect = 0;
         capturingReflections = false;
+        capturingReflectionGeometry = false;
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
     }
     void menu(const MenuOverlay& overlay, Size drawable) const {
         if (!overlay.visible) {
@@ -923,61 +961,102 @@ struct SceneRenderer::Impl {
         glDepthMask(GL_FALSE);
         const auto& program = programs.menu;
         state.bindProgram(program.shader.id());
-        const float fit = std::min(static_cast<float>(drawable.width) / renderSize.width,
-                                   static_cast<float>(drawable.height) / renderSize.height);
-        matrix(program.mvp,
-               scale({renderSize.width * fit / drawable.width * 2, renderSize.height * fit / drawable.height * 2, 1}));
+        const auto fit = frameScale(renderSize, drawable);
+        matrix(program.mvp, scale({2 * fit.x, 2 * fit.y, 1}));
         state.uniform1f(program.time, overlay.time);
         state.uniform1i(program.selection, overlay.selection);
         quad.draw();
         glDepthMask(GL_TRUE);
         glEnable(GL_DEPTH_TEST);
     }
-    void drawOverlayObjects(const Scene& scene, Size drawable) {
-        if (scene.overlayObjects.empty())
+    void drawOverlays(const Scene& scene, Size drawable) {
+        if (scene.overlayObjects.empty() && scene.foregroundObjects.empty() && scene.foregroundBursts.empty())
             return;
+        // Screen-space objects have their own depth and never receive world shadows.
+        shadowTexelDepth = {};
         const Mat4 savedViewProjection = viewProjection;
-        const float aspect = static_cast<float>(renderSize.width) / renderSize.height;
-        const float fit = std::min(static_cast<float>(drawable.width) / renderSize.width,
-                                   static_cast<float>(drawable.height) / renderSize.height);
-        const float width = renderSize.width * fit / drawable.width;
-        const float height = renderSize.height * fit / drawable.height;
-        viewProjection = multiply(scale({width, height, 1}), orthographic(aspect, 1, -1, 1));
-        glDisable(GL_DEPTH_TEST);
-        glDepthMask(GL_FALSE);
+        const auto savedMode = mode;
         glEnable(GL_BLEND);
         glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-        for (const auto& item : scene.overlayObjects)
-            std::visit([this, &scene](const auto& command) { draw(command, scene); }, item);
-        glDepthMask(GL_TRUE);
-        glEnable(GL_DEPTH_TEST);
+        if (!scene.overlayObjects.empty()) {
+            const bool window = scene.overlaySpace == OverlaySpace::Window;
+            const Size frame = window ? drawable : renderSize;
+            const float aspect = static_cast<float>(frame.width) / frame.height;
+            const auto fit = frameScale(frame, drawable);
+            viewProjection = multiply(scale({fit.x, fit.y, 1}), orthographic(aspect, 1, -1, 1));
+            ++viewId;
+            if (window) {
+                mode = RenderMode::Normal;
+                glEnable(GL_DITHER);
+            }
+            glDisable(GL_DEPTH_TEST);
+            glDepthMask(GL_FALSE);
+            for (const auto& item : scene.overlayObjects)
+                std::visit([this, &scene](const auto& command) { draw(command, scene); }, item);
+            glDepthMask(GL_TRUE);
+            glEnable(GL_DEPTH_TEST);
+        }
+        if (!scene.foregroundObjects.empty() || !scene.foregroundBursts.empty()) {
+            mode = RenderMode::Normal;
+            glEnable(GL_DITHER);
+            viewProjection = scene.camera.viewProjection(static_cast<float>(drawable.width) / drawable.height);
+            ++viewId;
+            glClear(GL_DEPTH_BUFFER_BIT);
+            for (const auto& item : scene.foregroundObjects)
+                std::visit([this, &scene](const auto& command) { draw(command, scene); }, item);
+            glDepthMask(GL_FALSE);
+            glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE, GL_ZERO, GL_ONE);
+            for (const auto& item : scene.foregroundObjects) {
+                if (const auto* sprite = std::get_if<Sprite>(&item))
+                    drawRipple(*sprite, scene);
+            }
+            for (const auto& burst : scene.foregroundBursts)
+                draw(burst, scene);
+            glDepthMask(GL_TRUE);
+            glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        }
+        mode = savedMode;
+        if (mode != RenderMode::Normal)
+            glDisable(GL_DITHER);
         viewProjection = savedViewProjection;
     }
+    void composeScreenEffects(const RenderTarget& source, const Camera& camera, float aoStrength) {
+        screenEffects.bind();
+        glDisable(GL_DEPTH_TEST);
+        glDisable(GL_BLEND);
+        const auto& p = programs.screenEffects;
+        state.bindProgram(p.shader.id());
+        state.uniform2f(p.scale, 2, 2);
+        state.uniform3f(p.camera, camera.nearPlane, camera.farPlane, std::tan(radians(camera.verticalFov) * .5f));
+        matrix(p.view, lookAt(camera.position, camera.target, camera.up));
+        state.uniform3f(p.occlusion, settings.ambientOcclusionRadius, aoStrength, settings.ambientOcclusionBias);
+        state.uniform1f(p.outlineStrength, settings.outlineStrength);
+        state.uniform1i(p.outlineWidth, psx() ? 1 : settings.outlineWidth);
+        state.bindSampler(1, 0);
+        state.bindSampler(2, 0);
+        texture(p.depth, source.depthTexture(), 1);
+        texture(p.surface, source.surfaceTexture(), 2);
+        quad.draw();
+    }
     template <class Program>
-    void present(Size drawable, const Program& p, unsigned int source, unsigned int depthTexture,
-                 const Camera& camera, float lensStrength) const {
+    void present(Size drawable, const Program& p, unsigned int source, unsigned int effects, float lensStrength) const {
         state.bindSampler(0, 0);
         RenderTarget::bindDefault(drawable);
         glClearColor(0, 0, 0, 1);
         glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
         glDisable(GL_DEPTH_TEST);
         glDisable(GL_BLEND);
-        const float fit = std::min(static_cast<float>(drawable.width) / renderSize.width,
-                                   static_cast<float>(drawable.height) / renderSize.height);
+        const auto fit = frameScale(renderSize, drawable);
         state.bindProgram(p.shader.id());
-        state.uniform2f(p.scale, renderSize.width * fit / drawable.width * 2,
-                        renderSize.height * fit / drawable.height * 2);
+        state.uniform2f(p.scale, 2 * fit.x, 2 * fit.y);
         state.uniform1f(p.lensStrength, lensStrength);
         state.uniform1f(p.lensAspect, static_cast<float>(renderSize.width) / renderSize.height);
         if constexpr (requires { p.antiAliasing; })
             state.uniform1i(p.antiAliasing, settings.antiAliasing);
-        state.uniform1i(p.aoEnabled, settings.screenSpaceAmbientOcclusion && depthTexture != 0);
-        state.uniform3f(p.aoCamera, camera.nearPlane, camera.farPlane,
-                        std::tan(radians(camera.verticalFov) * 0.5f));
-        state.uniform3f(p.aoParameters, settings.ambientOcclusionRadius, settings.ambientOcclusionStrength,
-                        settings.ambientOcclusionBias);
+        state.uniform1i(p.effectsEnabled, effects != 0);
         texture(p.texture, source);
-        texture(p.aoDepth, depthTexture, 1);
+        state.bindSampler(1, 0);
+        texture(p.effects, effects, 1);
         quad.draw();
         state.bindSampler(1, 0);
         glEnable(GL_DEPTH_TEST);
@@ -989,7 +1068,6 @@ struct SceneRenderer::Impl {
         if (retroRaster.width <= 0 || retroRaster.height <= 0)
             throw std::invalid_argument("Retro raster dimensions must be positive");
         state.reset();
-        state.activeTexture(GL_TEXTURE0);
         cloudUniformsReady = {};
         if (drawable.width <= 0 || drawable.height <= 0) {
             return;
@@ -998,21 +1076,26 @@ struct SceneRenderer::Impl {
             !std::isfinite(scene.camera.fisheyeStrength) ? 0.0f : std::clamp(scene.camera.fisheyeStrength, 0.0f, 0.25f);
         const Size scaled{std::max(1, static_cast<int>(std::lround(drawable.width * settings.renderScale))),
                           std::max(1, static_cast<int>(std::lround(drawable.height * settings.renderScale)))};
-        const bool cameraPass = mode == RenderMode::Normal &&
-            (lensStrength > 0 || settings.screenSpaceAmbientOcclusion || settings.antiAliasing || settings.renderScale < 1);
-        if (cameraPass && (!cameraTarget || cameraTarget->size().width != scaled.width ||
-                           cameraTarget->size().height != scaled.height)) {
-            cameraTarget = std::make_unique<RenderTarget>(scaled, RenderTarget::Kind::ColorDepth);
-        }
-        if (psx() && (retro.size().width != retroRaster.width || retro.size().height != retroRaster.height))
-            retro = RenderTarget(retroRaster, RenderTarget::Kind::ColorDepthAlpha);
         renderSize = psx() ? retroRaster : scaled;
-        viewProjection = scene.camera.viewProjection(static_cast<float>(renderSize.width) / renderSize.height);
-        lightProjection = scene.light.viewProjection();
+        const float aoStrength = settings.screenSpaceAmbientOcclusion ? settings.ambientOcclusionStrength : 0.f;
+        const bool useSurfaceEffects = aoStrength > 0 || settings.outlineStrength > 0;
+        const bool cameraPass =
+            psx() || lensStrength > 0 || useSurfaceEffects || settings.antiAliasing || settings.renderScale < 1;
+        auto& camera = psx() ? retro : cameraTarget;
+        const auto needsResize = [&](const RenderTarget& target) {
+            return target.size().width != renderSize.width || target.size().height != renderSize.height;
+        };
+        if (cameraPass && (needsResize(camera) || bool(camera.surfaceTexture()) != useSurfaceEffects)) {
+            const auto kind = useSurfaceEffects ? RenderTarget::Kind::SceneSurfaces
+                              : psx()           ? RenderTarget::Kind::ColorDepthAlpha
+                                                : RenderTarget::Kind::ColorDepth;
+            camera = RenderTarget(renderSize, kind);
+        }
+        if (useSurfaceEffects && needsResize(screenEffects))
+            screenEffects = RenderTarget(renderSize, RenderTarget::Kind::ScreenEffects);
         visibility.prepare(scene);
-        lighting.prepare(scene);
+        lighting.prepare(scene, settings);
         skinning.beginFrame();
-        visibility.setView(lightProjection);
 
         glDisable(GL_SCISSOR_TEST);
         glDisable(GL_CULL_FACE);
@@ -1036,70 +1119,49 @@ struct SceneRenderer::Impl {
         glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
         glBlendEquation(GL_FUNC_ADD);
         glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
-        state.bindSampler(0, 0);
-        state.bindSampler(1, 0);
-        state.bindSampler(2, 0);
-        state.bindSampler(3, 0);
-        state.bindSampler(4, 0);
-        state.bindSampler(5, 0);
-        state.bindSampler(6, 0);
-        state.bindSampler(7, 0);
-        state.bindSampler(8, 0);
-        for (GLuint unit = 9; unit <= 13; ++unit) {
-            state.bindSampler(unit, 0);
-            state.activeTexture(GL_TEXTURE0 + unit);
-            state.bindTexture(GL_TEXTURE_2D, 0);
-        }
-        state.activeTexture(GL_TEXTURE8);
-        state.bindTexture(GL_TEXTURE_2D, 0);
-        state.activeTexture(GL_TEXTURE7);
-        state.bindTexture(GL_TEXTURE_2D, 0);
-        state.activeTexture(GL_TEXTURE6);
-        state.bindTexture(GL_TEXTURE_CUBE_MAP, 0);
-        state.activeTexture(GL_TEXTURE1);
-        state.bindTexture(GL_TEXTURE_2D, 0);
-        state.activeTexture(GL_TEXTURE0);
-        shadow.bind();
+        state.clearViewBindings();
         glEnable(GL_DEPTH_TEST);
         glDepthMask(GL_TRUE);
         glDisable(GL_BLEND);
         glEnable(GL_POLYGON_OFFSET_FILL);
-        glPolygonOffset(1.5f, 2.0f);
-        glClear(GL_DEPTH_BUFFER_BIT);
-        for (std::size_t i = 0; settings.shadows && i < scene.objects.size(); ++i) {
-            // Sprite meshes can include authored extrusion beyond their unit quad.
-            if (std::holds_alternative<Sprite>(scene.objects[i]) || visibility.objectVisible(i)) {
-                std::visit([this](const auto& item) { cast(item); }, scene.objects[i]);
-            }
-        }
+        glPolygonOffset(1.1f, 2.0f);
+        drawShadows(scene);
+        viewProjection = scene.camera.viewProjection(static_cast<float>(renderSize.width) / renderSize.height);
         glDisable(GL_POLYGON_OFFSET_FILL);
         glEnable(GL_BLEND);
         glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
 
         captureReflections(scene);
-        capturePlanarReflections(scene);
+        capturePlanarReflections(scene, drawable);
 
-        if (psx()) {
-            retro.bind();
-            glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
-        } else if (cameraPass) {
-            cameraTarget->bind();
-        } else {
+        if (cameraPass)
+            camera.bind();
+        else
             RenderTarget::bindDefault(drawable);
-        }
+        if (psx())
+            glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
         clearSkyColor(scene);
         glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
-        viewUniformsReady.clear();
-        environmentUniformsReady.clear();
+        if (useSurfaceEffects) {
+            constexpr float emptySurface[4]{};
+            glClearBufferfv(GL_COLOR, 1, emptySurface);
+            glColorMaski(1, GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+            glDisablei(GL_BLEND, 1);
+        }
+        celShadedView = ++viewId;
         // Leave a small margin for console vertex snapping at the viewport edges.
         visibility.setView(viewProjection, reflectionClipPlane,
                            psx() ? 2 * settings.retroPixelStep / std::min(renderSize.width, renderSize.height) : 0);
+        visibleLights.selectVisible(lighting.points, visibility);
         background(scene);
-        for (std::size_t i = 0; i < scene.objects.size(); ++i) {
-            if (std::holds_alternative<Sprite>(scene.objects[i]) || visibility.objectVisible(i)) {
-                std::visit([&](const auto& item) { draw(item, scene); }, scene.objects[i]);
-            }
-        }
+        if (useSurfaceEffects)
+            glColorMaski(1, GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+        drawVisibleObjects(scene, scene);
+        // Effects and overlays use their own lighting.
+        if (settings.celShadingStrength > 0)
+            ++viewId;
+        if (useSurfaceEffects)
+            glColorMaski(1, GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
         drawParticles(scene, scene);
         glDepthMask(GL_FALSE);
         // Additive world effects preserve the visible objects' dither mask.
@@ -1114,41 +1176,24 @@ struct SceneRenderer::Impl {
         }
         glDepthMask(GL_TRUE);
         glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        if (useSurfaceEffects) {
+            glColorMaski(1, GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+            composeScreenEffects(camera, scene.camera, aoStrength);
+        }
+        const unsigned int effectsTexture = useSurfaceEffects ? screenEffects.texture() : 0;
         if (psx()) {
             state.bindProgram(programs.retro.shader.id());
             state.uniform1f(programs.retro.ditherStrength, settings.retroDitherStrength);
-            present(drawable, programs.retro, retro.texture(), retro.depthTexture(), scene.camera, lensStrength);
+            present(drawable, programs.retro, camera.texture(), effectsTexture, lensStrength);
         } else if (cameraPass) {
-            present(drawable, programs.present, cameraTarget->texture(), cameraTarget->depthTexture(), scene.camera,
-                    lensStrength);
+            present(drawable, programs.present, camera.texture(), effectsTexture, lensStrength);
         }
-        // Composite screen-space lettering and UI after retro/lens effects.
-        drawOverlayObjects(scene, drawable);
+        // Composite HUD and foreground models after the world presentation.
+        drawOverlays(scene, drawable);
         menu(scene.menu, drawable);
-        state.activeTexture(GL_TEXTURE0);
-        state.bindTexture(GL_TEXTURE_2D, 0);
         skinning.finishFrame();
         glBindVertexArray(0);
-        state.bindSampler(0, 0);
-        state.bindSampler(2, 0);
-        state.bindSampler(3, 0);
-        state.bindSampler(4, 0);
-        state.bindSampler(5, 0);
-        state.bindSampler(6, 0);
-        state.bindSampler(7, 0);
-        state.bindSampler(8, 0);
-        for (GLuint unit = 9; unit <= 13; ++unit) {
-            state.bindSampler(unit, 0);
-            state.activeTexture(GL_TEXTURE0 + unit);
-            state.bindTexture(GL_TEXTURE_2D, 0);
-        }
-        state.activeTexture(GL_TEXTURE8);
-        state.bindTexture(GL_TEXTURE_2D, 0);
-        state.activeTexture(GL_TEXTURE7);
-        state.bindTexture(GL_TEXTURE_2D, 0);
-        state.activeTexture(GL_TEXTURE6);
-        state.bindTexture(GL_TEXTURE_CUBE_MAP, 0);
-        state.activeTexture(GL_TEXTURE0);
+        state.clearViewBindings();
         glUseProgram(0);
     }
 };
@@ -1160,10 +1205,10 @@ void SceneRenderer::render(const Scene& scene, Size drawable, Size retroRaster) 
 void SceneRenderer::setSettings(const RenderSettings& settings) {
     settings.validate();
     const int shadowSize = settings.shadows ? settings.shadowMapSize : 1;
-    if (impl_->shadow.size().width != shadowSize)
+    if (impl_->shadow.size().width != shadowSize) {
         impl_->shadow = RenderTarget({shadowSize, shadowSize}, RenderTarget::Kind::Shadow);
-    if (impl_->retro.size().width != settings.retroSize.width || impl_->retro.size().height != settings.retroSize.height)
-        impl_->retro = RenderTarget(settings.retroSize, RenderTarget::Kind::ColorDepthAlpha);
+        impl_->focusShadow = {};
+    }
     if (settings.worldReflectionMapSize != impl_->settings.worldReflectionMapSize)
         impl_->reflectionMap.reset();
     impl_->planarReflections.setSettings(settings);

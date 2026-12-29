@@ -1,7 +1,7 @@
+#include "TempDirectory.h"
 #include "TestSupport.h"
 #include "engine/assets/ModelPose.h"
 #include <algorithm>
-#include <chrono>
 #include <cstdint>
 #include <fstream>
 #include <limits>
@@ -23,20 +23,9 @@ Vec3 vertex(const ModelData& data, const ModelPose& pose, std::size_t index) {
     }
     return result;
 }
-struct Fixture {
-    std::filesystem::path path =
-        std::filesystem::temp_directory_path() /
-        ("subway-skin-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-    Fixture() { std::filesystem::create_directory(path); }
-    ~Fixture() {
-        std::error_code error;
-        std::filesystem::remove_all(path, error);
-    }
-    void json(const std::string& text) { std::ofstream(path / "scene.gltf") << text; }
-};
 } // namespace
 void skinningAssetChecks() {
-    Fixture fixture;
+    TempDirectory fixture;
     {
         std::ofstream binary(fixture.path / "mesh.bin", std::ios::binary);
         const float positions[] = {0, 0, 0, 0, 1, 0, 1, 1, 0};
@@ -64,8 +53,9 @@ void skinningAssetChecks() {
 {"bufferView":4,"componentType":5126,"count":2,"type":"MAT4"}],
 "skins":[{"joints":[1,2],"inverseBindMatrices":4}],
 "meshes":[{"primitives":[{"attributes":{"POSITION":0,"JOINTS_0":2,"WEIGHTS_0":3},"indices":1}]}]})";
-    fixture.json(json);
-    const auto data = loadGltf(fixture.path / "scene.gltf", 2);
+    const auto path = fixture.path / "scene.gltf";
+    writeText(path, json);
+    const auto data = loadGltf(path, 2);
     CHECK(data.skins.size() == 1 && data.primitives[0].influences.size() == 3);
     // The child's index precedes its parent, skin indices differ from node indices, and the mesh-node transform is
     // ignored.
@@ -96,8 +86,8 @@ void skinningAssetChecks() {
         const auto position = bad.find(from);
         CHECK(position != std::string::npos);
         bad.replace(position, std::char_traits<char>::length(from), to);
-        fixture.json(bad);
-        checkThrows([&] { loadGltf(fixture.path / "scene.gltf"); });
+        writeText(path, bad);
+        checkThrows([&] { loadGltf(path); });
     }
     const auto cat = loadGltf(std::filesystem::path(TEST_ASSET_DIR) / "models/gato/gato.gltf", 1.75f);
     CHECK(cat.skins[0].joints.size() == 38 && cat.primitives[0].influences.size() == 1140);

@@ -10,7 +10,7 @@ RenderTarget::RenderTarget(Size size, Kind kind, int samples) : size_(size) {
     if (size.width <= 0 || size.height <= 0 || samples < 1 ||
         (kind != Kind::ColorDepth && kind != Kind::ColorDepthAlpha && samples != 1)) {
         throw std::invalid_argument(
-            "Render target requires positive dimensions/samples; shadow/reflection targets use one sample");
+            "Render target requires positive dimensions and samples; only regular color targets support MSAA");
     }
     if (samples > 1) {
         int maxSamples = 1;
@@ -19,44 +19,50 @@ RenderTarget::RenderTarget(Size size, Kind kind, int samples) : size_(size) {
     }
     glGenFramebuffers(1, &fbo_);
     glGenTextures(1, &texture_);
-    if (kind != Kind::Shadow) {
+    const bool effects = kind == Kind::ScreenEffects;
+    const bool surfaces = kind == Kind::SceneSurfaces;
+    if (kind != Kind::Shadow && !effects) {
         if (samples_ == 1 && kind != Kind::Reflection) {
             glGenTextures(1, &depthTexture_);
         } else {
             glGenRenderbuffers(1, &depth_);
         }
     }
+    if (surfaces)
+        glGenTextures(1, &surfaceTexture_);
     if (samples_ > 1) {
         glGenFramebuffers(1, &resolveFbo_);
         glGenRenderbuffers(1, &colorBuffer_);
     }
-    if (!fbo_ || !texture_ || (kind != Kind::Shadow && !depth_ && !depthTexture_) ||
-        (samples_ > 1 && (!resolveFbo_ || !colorBuffer_))) {
+    if (!fbo_ || !texture_ || (kind != Kind::Shadow && !effects && !depth_ && !depthTexture_) ||
+        (surfaces && !surfaceTexture_) || (samples_ > 1 && (!resolveFbo_ || !colorBuffer_))) {
         release();
         throw std::runtime_error("Could not allocate render target");
     }
     const bool shadow = kind == Kind::Shadow;
     const bool reflection = kind == Kind::Reflection;
-    const bool alpha = kind == Kind::ColorDepthAlpha;
-    const GLenum colorFormat = reflection ? GL_SRGB8 : alpha ? GL_RGBA8 : GL_RGB8;
+    const bool alpha = kind == Kind::ColorDepthAlpha || surfaces || reflection;
+    const GLenum colorFormat = effects ? GL_R8 : reflection ? GL_SRGB8_ALPHA8 : alpha ? GL_RGBA8 : GL_RGB8;
+    const GLint colorFilter = reflection || effects ? GL_LINEAR : GL_NEAREST;
     glBindTexture(GL_TEXTURE_2D, texture_);
     glTexImage2D(GL_TEXTURE_2D, 0, shadow ? GL_DEPTH_COMPONENT24 : colorFormat, size.width, size.height, 0,
-                 shadow  ? GL_DEPTH_COMPONENT
-                 : alpha ? GL_RGBA
-                         : GL_RGB,
+                 shadow    ? GL_DEPTH_COMPONENT
+                 : effects ? GL_RED
+                 : alpha   ? GL_RGBA
+                           : GL_RGB,
                  shadow ? GL_FLOAT : GL_UNSIGNED_BYTE, nullptr);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER,
                     reflection ? GL_LINEAR_MIPMAP_LINEAR
                     : shadow   ? GL_LINEAR
-                               : GL_NEAREST);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, shadow || reflection ? GL_LINEAR : GL_NEAREST);
+                               : colorFilter);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, shadow ? GL_LINEAR : colorFilter);
     if (reflection) {
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, maxMipLevel());
         // Allocate the chain without filtering an empty image. The first capture
         // fills level zero before generating its actual reflection mipmaps.
         for (int level = 1; level <= maxMipLevel(); ++level) {
             glTexImage2D(GL_TEXTURE_2D, level, colorFormat, std::max(1, size.width >> level),
-                         std::max(1, size.height >> level), 0, GL_RGB, GL_UNSIGNED_BYTE, nullptr);
+                         std::max(1, size.height >> level), 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
         }
     }
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, shadow ? GL_CLAMP_TO_BORDER : GL_CLAMP_TO_EDGE);
@@ -96,7 +102,7 @@ RenderTarget::RenderTarget(Size size, Kind kind, int samples) : size_(size) {
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
         glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, depthTexture_, 0);
         glBindTexture(GL_TEXTURE_2D, 0);
-    } else {
+    } else if (depth_) {
         glBindRenderbuffer(GL_RENDERBUFFER, depth_);
         if (samples_ > 1) {
             glRenderbufferStorageMultisample(GL_RENDERBUFFER, samples_, GL_DEPTH_COMPONENT24, size.width, size.height);
@@ -105,6 +111,18 @@ RenderTarget::RenderTarget(Size size, Kind kind, int samples) : size_(size) {
         }
         glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, depth_);
         glBindRenderbuffer(GL_RENDERBUFFER, 0);
+    }
+    if (surfaces) {
+        glBindTexture(GL_TEXTURE_2D, surfaceTexture_);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, size.width, size.height, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT1, GL_TEXTURE_2D, surfaceTexture_, 0);
+        constexpr GLenum buffers[] = {GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1};
+        glDrawBuffers(2, buffers);
+        glBindTexture(GL_TEXTURE_2D, 0);
     }
     const bool complete = glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
@@ -126,6 +144,7 @@ RenderTarget& RenderTarget::operator=(RenderTarget&& other) noexcept {
         texture_ = std::exchange(other.texture_, 0);
         depth_ = std::exchange(other.depth_, 0);
         depthTexture_ = std::exchange(other.depthTexture_, 0);
+        surfaceTexture_ = std::exchange(other.surfaceTexture_, 0);
         resolveFbo_ = std::exchange(other.resolveFbo_, 0);
         colorBuffer_ = std::exchange(other.colorBuffer_, 0);
         samples_ = std::exchange(other.samples_, 1);
@@ -146,13 +165,15 @@ void RenderTarget::release() {
     if (depthTexture_) {
         glDeleteTextures(1, &depthTexture_);
     }
+    if (surfaceTexture_)
+        glDeleteTextures(1, &surfaceTexture_);
     if (resolveFbo_) {
         glDeleteFramebuffers(1, &resolveFbo_);
     }
     if (colorBuffer_) {
         glDeleteRenderbuffers(1, &colorBuffer_);
     }
-    fbo_ = texture_ = depth_ = depthTexture_ = resolveFbo_ = colorBuffer_ = 0;
+    fbo_ = texture_ = depth_ = depthTexture_ = surfaceTexture_ = resolveFbo_ = colorBuffer_ = 0;
 }
 void RenderTarget::bind() const {
     glBindFramebuffer(GL_FRAMEBUFFER, fbo_);

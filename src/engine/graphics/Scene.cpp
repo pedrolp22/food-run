@@ -30,7 +30,12 @@ float DirectionalLight::lightForNormal(Vec3 normal) const {
     return a + (1.0f - a) * std::max(0.0f, dot(normal, normalize(direction)));
 }
 Mat4 DirectionalLight::viewProjection() const {
-    const Vec3 sun = normalize(direction);
+    Vec3 sun = normalize(direction);
+    const float horizontal = std::hypot(sun.x, sun.z);
+    if (shadow.maxGroundStretch > 0 && horizontal > 0) {
+        const float minElevation = horizontal / shadow.maxGroundStretch;
+        sun = normalize({sun.x, std::max(sun.y, minElevation), sun.z});
+    }
     const Vec3 eye = {shadow.center.x + sun.x * shadow.lightDistance, shadow.center.y + sun.y * shadow.lightDistance,
                       shadow.center.z + sun.z * shadow.lightDistance};
     // Also support a vertical sun without a degenerate lookAt basis.

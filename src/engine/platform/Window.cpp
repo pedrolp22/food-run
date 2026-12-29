@@ -41,7 +41,7 @@ Window::Window(const WindowSettings& settings) {
         if (!gladLoadGLLoader(reinterpret_cast<GLADloadproc>(SDL_GL_GetProcAddress))) {
             throw std::runtime_error("Could not load OpenGL functions");
         }
-        if (SDL_GL_SetSwapInterval(settings.vsync ? 1 : 0) != 0) {
+        if (!setVsync(settings.vsync)) {
             std::cerr << "VSync setup warning: " << SDL_GetError() << '\n';
         }
     } catch (...) {
@@ -82,7 +82,11 @@ void Window::setSize(graphics::Size size) const {
     SDL_SetWindowSize(window_, size.width, size.height);
 }
 bool Window::setBorderless(bool enabled) const {
-    return SDL_SetWindowFullscreen(window_, enabled ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0) == 0;
+    if (SDL_SetWindowFullscreen(window_, enabled ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0) != 0)
+        return false;
+    // The swap interval can belong to the drawable, which can change with the window mode.
+    applyVsync();
+    return true;
 }
 bool Window::borderless() const {
     return (SDL_GetWindowFlags(window_) & SDL_WINDOW_FULLSCREEN_DESKTOP) == SDL_WINDOW_FULLSCREEN_DESKTOP;
@@ -92,11 +96,17 @@ graphics::Size Window::drawableSize() const {
     SDL_GL_GetDrawableSize(window_, &size.width, &size.height);
     return size;
 }
-bool Window::setVsync(bool enabled) const {
-    makeCurrent();
-    return SDL_GL_SetSwapInterval(enabled ? 1 : 0) == 0;
+bool Window::setVsync(bool enabled) {
+    vsyncRequested_ = enabled;
+    return applyVsync();
+}
+bool Window::applyVsync() const {
+    if (SDL_GL_GetCurrentContext() != context_)
+        makeCurrent();
+    const int interval = vsyncRequested_ ? 1 : 0;
+    return SDL_GL_SetSwapInterval(interval) == 0 && SDL_GL_GetSwapInterval() == interval;
 }
 bool Window::vsync() const {
-    return SDL_GL_GetSwapInterval() != 0;
+    return SDL_GL_GetSwapInterval() == 1;
 }
 } // namespace engine::platform

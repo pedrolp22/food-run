@@ -2,7 +2,7 @@
 
 in vec2 vTexCoord;
 noperspective in vec2 vAffineTexCoord;
-out vec4 FragColor;
+layout(location = 0) out vec4 FragColor;
 
 uniform sampler2D uTexture;
 uniform float uLod;
@@ -32,4 +32,5 @@ void main() {
     if (texel.a < uAlphaCutoff) { discard; }
     vec3 surface = texel.rgb * uColor * light * (1.0 + heatBoost);
     FragColor = vec4(distanceFog(surface), uAlpha);
+    writeQuadSurface(uAlpha, uAlphaCutoff);
 }

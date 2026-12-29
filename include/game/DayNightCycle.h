@@ -1,6 +1,6 @@
 #pragma once
 
-#include "GameConfig.h"
+#include "game/GameConfig.h"
 
 namespace game {
 // Score-triggered environment animation; advances only with gameplay time.

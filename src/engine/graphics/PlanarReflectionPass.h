@@ -12,6 +12,10 @@ namespace engine::graphics {
 class RenderTarget;
 namespace detail {
 class RenderState;
+inline bool reflectsWorld(const Quad& surface) {
+    return surface.texture && surface.opacity > 0 && surface.windowMaterial.worldReflections &&
+           (surface.skyscraperWindows || (surface.buildingSurface && surface.materialTextures.glass));
+}
 struct ScreenBounds {
     float left = 1, bottom = 1, right = -1, top = -1;
 };
@@ -19,6 +23,7 @@ struct ReflectionFrame {
     math::Mat4 viewProjection;
     Size size;
     RenderMode mode;
+    Size drawable;
 };
 struct PlanarReflectionView {
     Camera camera;
@@ -29,11 +34,16 @@ struct PlanarReflectionView {
     std::array<float, 4> clipPlane{};
     RenderTarget* target = nullptr; // Owned by the pass; valid until the next update.
 };
-struct PlanarReflectionBinding {
+struct PlanarReflectionImage {
     unsigned int texture = 0;
     math::Mat4 viewProjection;
     math::Vec2 textureScale = {1, 1};
     float maxLod = 0;
+};
+struct PlanarReflectionBinding {
+    PlanarReflectionImage image;
+    std::optional<PlanarReflectionImage> previous;
+    float transition = 1;
     float strength = 0;
 };
 

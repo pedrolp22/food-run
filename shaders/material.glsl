@@ -62,7 +62,7 @@ MaterialBrdf materialBrdf(vec3 albedo, vec3 normal, vec3 view, float roughness, 
 }
 
 vec3 materialRadianceEnvironment(MaterialBrdf material, vec3 normal, vec3 worldPosition, vec3 view,
-                                 vec2 shade, float visibility, float occlusion, vec3 environment) {
+                                 vec2 shade, float geometricLight, float visibility, float occlusion, vec3 environment) {
     vec3 light = uSunDir;
     vec3 halfVector = light + view;
     halfVector /= max(length(halfVector), 0.00001);
@@ -73,8 +73,8 @@ vec3 materialRadianceEnvironment(MaterialBrdf material, vec3 normal, vec3 worldP
     vec3 dx = dFdx(halfVector);
     vec3 dy = dFdy(halfVector);
     float sunAlpha = min(material.alphaSquared + min(0.25 * (dot(dx, dx) + dot(dy, dy)), 0.25), 1.0);
-    vec3 direct = evaluateBrdf(material, noL, noH, voH, sunAlpha) * uSunRadiance *
-                  PI * shade.y * visibility;
+    vec2 lightWeights = vec2(celDiffuse(shade.y, shade.x, geometricLight), shade.y);
+    vec3 direct = evaluateBrdf(material, noL, noH, voH, sunAlpha, lightWeights) * uSunRadiance * PI * visibility;
 
     occlusion = clamp(occlusion, 0.0, 1.0);
     vec3 indirect = (vec3(1.0) - material.environmentWeight) * material.diffuseColor *
@@ -104,13 +104,13 @@ vec3 materialRadianceEnvironment(MaterialBrdf material, vec3 normal, vec3 worldP
     return direct + indirect + local;
 }
 
-vec3 materialRadiance(vec3 albedo, vec3 normal, vec3 worldPosition, vec2 shade, float visibility,
-                      float roughness, float metallic, float reflectivity, float occlusion,
+vec3 materialRadiance(vec3 albedo, vec3 normal, vec3 worldPosition, vec2 shade, float geometricLight,
+                      float visibility, float roughness, float metallic, float reflectivity, float occlusion,
                       float dielectricReflectance) {
     vec3 toCamera = uCameraPosition - worldPosition;
     vec3 view = toCamera / max(length(toCamera), 0.00001);
     MaterialBrdf material = materialBrdf(albedo, normal, view, roughness, metallic, reflectivity, dielectricReflectance);
     vec3 reflection = reflect(-view, normal);
-    return materialRadianceEnvironment(material, normal, worldPosition, view, shade, visibility, occlusion,
+    return materialRadianceEnvironment(material, normal, worldPosition, view, shade, geometricLight, visibility, occlusion,
                                        reflectedEnvironment(reflection, normal, material.roughness));
 }

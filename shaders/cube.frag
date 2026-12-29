@@ -2,7 +2,7 @@
 
 in vec3 vNormal;
 noperspective in vec2 vVertexLight;
-out vec4 FragColor;
+layout(location = 0) out vec4 FragColor;
 
 uniform vec3 uColor;
 uniform vec3 uSunDir;
@@ -17,6 +17,7 @@ void main() {
     float visibility = sunVisibility(diffuse);
     float light = shade.x * ditheredShadowAmbient(visibility, diffuse) *
                       ambientOcclusionVisibility(visibility, diffuse) +
-                  shade.y * visibility;
+                  celDiffuse(shade.y, shade.x, diffuse) * visibility;
     FragColor = vec4(distanceFog(uColor * light), 1.0);
+    writeSurface(normal, 1.0, 0.0);
 }

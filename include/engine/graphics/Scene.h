@@ -34,6 +34,9 @@ struct ShadowVolume {
     float lightDistance = 100;
     float nearPlane = 1;
     float farPlane = 200;
+    float maxGroundStretch = 0; // Horizontal shadow length per unit of height. Zero uses the light's elevation.
+    math::Vec3 focusCenter;
+    float focusHalfExtent = 0; // Optional square of finer shadow detail in light space, in world units.
 };
 struct DirectionalLight {
     math::Vec3 direction = {-1, 2, -1}; // From a surface toward the light.
@@ -137,9 +140,14 @@ struct Quad {
     math::Vec2 facadeVerticalRange = {0, 1}; // Normalized bottom/top in the whole facade, for foundation occlusion.
     float alphaCutoff = 0;                   // Cutout coverage, shared by color, shadow and reflection passes.
     bool doubleSided = false;                // Flip lighting normals on the back of thin surfaces.
+    bool oneSided = false;                   // Use the outward normal to cull backs in camera and reflection views.
+    bool reflectionOneSided = false;         // Use the outward normal to cull backs in reflection views.
     std::uint64_t reflectionId =
         0; // Optional stable facade identity across moving/rebuilt scenes; zero uses its plane.
     std::uint64_t reflectionGroupId = 0; // Related building faces share distance and activation timing.
+    bool secondaryReflection = false;    // Reserve more capture time for primary faces.
+
+    math::Vec3 center() const { return {model.values[12], model.values[13], model.values[14]}; }
 };
 struct Cube {
     math::Mat4 model = math::identity();
@@ -153,14 +161,17 @@ struct ModelInstance {
     bool pbrSurface = false;                           // Use each primitive's imported material factors.
     std::optional<SurfaceMaterial> materialOverride{}; // Optional finish override for this instance only.
     float emissiveScale = 1;                 // PBR emission multiplier; zero switches off the imported luminous texels.
-    float opacity = 1; // Multiplies material alpha for screen-space fades.
+    float opacity = 1;                       // Multiplies material alpha for screen-space fades.
     const assets::ModelPose* pose = nullptr; // Borrowed per-instance pose; null selects the model's bind pose.
+    bool silhouetteOutline = false;          // Keep outlines at the boundary of silhouette-only geometry.
+    bool smoothShadows = false;              // Filter shadow coverage continuously, including in PSX mode.
 };
 struct SpriteRipple {
     const SpriteOutline* shape = nullptr;
     float period = 1.2f; // Seconds between outgoing waves.
     float widthPixels = 2;
     float opacity = .85f;
+    float spectrum = 0; // Amount of animated hue variation around the contour.
 };
 struct Sprite {
     math::Mat4 model = math::identity();
@@ -173,6 +184,7 @@ struct Sprite {
     float outlinePixels = 2;
     SpriteRipple ripple{};
     float opacity = 1;
+    float iridescence = 0; // Strength of the moving color bands across the sprite, [0, 1].
 };
 using DrawCommand = std::variant<Quad, Cube, ModelInstance, Sprite>;
 struct SpriteBurst {
@@ -185,6 +197,8 @@ struct SpriteBurst {
     float opacity = 1;
 };
 using EffectCommand = std::variant<Quad, SpriteBurst>;
+enum class OverlaySpace { GameFrame, Window };
+
 struct Scene {
     Camera camera;
     DirectionalLight light;
@@ -193,9 +207,13 @@ struct Scene {
     float time = 0;
     std::vector<DrawCommand> objects;
     std::vector<DrawCommand> overlayObjects; // Screen-space models and sprites drawn over the completed frame.
-    std::vector<EffectCommand> effects;                  // Additive, depth-tested, no depth writes or shadow casting.
+    std::vector<EffectCommand> effects;      // Additive, depth-tested, no depth writes or shadow casting.
     std::optional<math::Vec3> reflectionProbePosition{}; // Empty captures the world at the camera position.
     std::vector<Quad> particles; // Alpha-blended surfaces, sorted per camera; no depth writes or shadow casting.
     std::vector<PointLight> pointLights; // Up to kMaxPointLights active local lights on PBR surfaces, in every view.
+    OverlaySpace overlaySpace = OverlaySpace::GameFrame;
+    // Perspective lettering and sprites composited at drawable resolution, with their own depth.
+    std::vector<DrawCommand> foregroundObjects;
+    std::vector<SpriteBurst> foregroundBursts; // Additive silhouette waves in the same native-resolution view.
 };
 } // namespace engine::graphics

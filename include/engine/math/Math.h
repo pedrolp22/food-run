@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <array>
 
 namespace engine::math {
@@ -17,6 +18,12 @@ struct Vec3 {
 struct Mat4 {
     std::array<float, 16> values{};
 };
+
+// Cubic easing on a nonempty interval, matching GLSL smoothstep.
+constexpr float smoothstep(float start, float end, float value) {
+    const float t = std::clamp((value - start) / (end - start), 0.f, 1.f);
+    return t * t * (3 - 2 * t);
+}
 
 float radians(float degrees);
 Vec3 operator-(const Vec3& left, const Vec3& right);

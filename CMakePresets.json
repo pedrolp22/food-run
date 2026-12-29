@@ -3,6 +3,17 @@
     "cmakeMinimumRequired": { "major": 3, "minor": 20, "patch": 0 },
     "configurePresets": [
         {
+            "name": "dev",
+            "displayName": "Game, examples and graphics tests (Ninja)",
+            "generator": "Ninja",
+            "binaryDir": "${sourceDir}/build/dev",
+            "cacheVariables": {
+                "CMAKE_BUILD_TYPE": "Release",
+                "SUBWAY_ENABLE_GRAPHICS_TESTS": "ON",
+                "SUBWAY_BUILD_EXAMPLES": "ON"
+            }
+        },
+        {
             "name": "release",
             "displayName": "Portable release (Ninja)",
             "generator": "Ninja",
@@ -28,10 +39,12 @@
         }
     ],
     "buildPresets": [
+        { "name": "dev", "configurePreset": "dev" },
         { "name": "release", "configurePreset": "release", "configuration": "Release" },
         { "name": "headless", "configurePreset": "headless" }
     ],
     "testPresets": [
+        { "name": "dev", "configurePreset": "dev", "output": { "outputOnFailure": true } },
         { "name": "release", "configurePreset": "release", "configuration": "Release", "output": { "outputOnFailure": true } },
         { "name": "headless", "configurePreset": "headless", "output": { "outputOnFailure": true } }
     ]

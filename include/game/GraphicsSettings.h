@@ -1,13 +1,16 @@
 #pragma once
 
-#include "GameConfig.h"
 #include "engine/graphics/RenderSettings.h"
+#include "game/GameConfig.h"
 #include <filesystem>
 
 namespace game {
 enum class GraphicsQuality { Off, Low, Medium, High };
 enum class GraphicsPreset { Low, Medium, High, Custom };
 enum class DisplayMode { Windowed, Borderless };
+
+// Fit the game's PSX raster limits to the drawable's aspect ratio.
+engine::graphics::Size retroRasterFor(engine::graphics::Size drawable);
 
 // User preferences, independent of the window and GPU resources.
 struct GraphicsSettings {

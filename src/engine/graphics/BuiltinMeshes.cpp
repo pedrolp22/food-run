@@ -5,8 +5,9 @@
 
 namespace engine::graphics {
 
-Mesh makeSpriteMesh(const Texture& texture) {
-    const auto geometry = assets::extrudeSprite(texture.alphaMask(), texture.size().width, texture.size().height);
+Mesh makeSpriteMesh(const Texture& texture, std::span<const std::uint8_t> pixelMask) {
+    const auto geometry =
+        assets::extrudeSprite(texture.alphaMask(), texture.size().width, texture.size().height, pixelMask);
     if (geometry.vertices.empty()) {
         return {};
     }

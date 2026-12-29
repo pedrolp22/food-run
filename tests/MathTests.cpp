@@ -6,6 +6,8 @@
 
 using namespace engine::math;
 void mathTests() {
+    CHECK(smoothstep(2, 4, 1) == 0 && smoothstep(2, 4, 5) == 1);
+    CHECK(near(smoothstep(2, 4, 2.5f), .15625f));
     const Mat4 model = multiply(translation({2, 3, 4}), scale({2, 3, 4}));
     const Vec3 position = transformPoint(model, {1, 1, 1});
     CHECK(near(position.x, 4) && near(position.y, 6) && near(position.z, 8));

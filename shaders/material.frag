@@ -5,10 +5,11 @@ in vec3 vNormal;
 in vec2 vTexCoord;
 noperspective in vec2 vAffineTexCoord;
 noperspective in vec2 vVertexLight;
-out vec4 FragColor;
+layout(location = 0) out vec4 FragColor;
 
 uniform sampler2D uTexture;
 uniform bool uHasTexture;
+uniform bool uQuad;
 uniform bool uColorIsLinear;
 uniform vec3 uColor;
 uniform float uSurfaceRoughness;
@@ -24,6 +25,7 @@ uniform float uAlpha;
 uniform float uAlphaCutoff;
 uniform float uBaseAlpha;
 uniform bool uDoubleSided;
+uniform bool uSilhouetteOutline;
 uniform sampler2D uEmissiveTexture;
 uniform bool uHasEmissiveTexture;
 uniform vec3 uEmissiveFactor;
@@ -56,14 +58,14 @@ void main() {
     vec3 properties = materialProperties(tc, vTexCoord);
     float occlusion = materialOcclusion(tc, vTexCoord);
     float noL = max(dot(normal, uSunDir), 0.0);
+    float geometricLight = max(dot(geometricNormal, uSunDir), 0.0);
     float ambient = clamp(uAmbient * (0.95 + 0.30 * normal.y), 0.0, 1.0);
     vec2 shade = uVertexLighting && !backFace ? vVertexLight : vec2(ambient, (1.0 - ambient) * noL);
     if (uVertexLighting && uHasNormalMap && !backFace) {
-        float geometricLight = max(dot(geometricNormal, uSunDir), 0.0);
         shade.y = max(shade.y + (1.0 - ambient) * (noL - geometricLight), 0.0);
     }
     float visibility = uReceivesShadow ? sunVisibility(noL) : 1.0;
-    vec3 radiance = materialRadiance(albedo, normal, vWorldPosition, shade, visibility,
+    vec3 radiance = materialRadiance(albedo, normal, vWorldPosition, shade, geometricLight, visibility,
                                     uSurfaceRoughness * properties.x, uSurfaceMetallic * properties.y,
                                     uSurfaceReflectivity * properties.z, occlusion, uSurfaceReflectance);
     vec3 emission = uEmissiveFactor;
@@ -72,4 +74,8 @@ void main() {
     }
     vec3 surface = displayColor(radiance * (1.0 + heatBoost) + emission);
     FragColor = vec4(distanceFog(mix(surface, uHazeColor, clamp(uHaze, 0.0, 1.0))), uAlpha);
+    if (uQuad)
+        writeQuadSurface(uAlpha, uAlphaCutoff);
+    else
+        writeSurface(geometricNormal, uAlpha, uAlphaCutoff, uSilhouetteOutline);
 }

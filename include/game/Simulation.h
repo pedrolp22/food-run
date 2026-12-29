@@ -16,7 +16,6 @@ class Simulation {
   private:
     void updatePlayer(float deltaTime);
     void updateWorld(float deltaTime);
-    void updateEntities(float deltaTime);
     void spawnEntity();
     GameState state_;
     float spawnTimer_ = 1;

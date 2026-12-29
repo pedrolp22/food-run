@@ -1,20 +1,32 @@
 #pragma once
 
+#include "engine/graphics/RenderSettings.h"
 #include "engine/graphics/Scene.h"
 #include <array>
 
 namespace engine::graphics::detail {
+class SceneVisibility;
+
+struct PointLighting {
+    std::array<float, kMaxPointLights * 4> positions{};
+    std::array<float, kMaxPointLights * 3> radiance{};
+    int count = 0;
+    void selectVisible(const PointLighting& world, const SceneVisibility& visibility);
+};
+
 // Per-frame, view-independent lighting. All color conversions and validation
-// happen once; mirrored views only replace their camera-position uniform.
+// happen once. Mirrored views select lights from the prepared list.
 struct FrameLighting {
     math::Vec3 sunDirection;
     Color skyRadiance;
     Color horizonRadiance;
     Color sunRadiance;
+    SkyPalette palette;
     Color hazeColor;
-    std::array<float, kMaxPointLights * 4> pointPositions{};
-    std::array<float, kMaxPointLights * 3> pointRadiance{};
-    int pointCount = 0;
-    void prepare(const Scene& scene);
+    Color fogColor;
+    float panoramaNight;
+    bool texturedClouds;
+    PointLighting points;
+    void prepare(const Scene& scene, const RenderSettings& settings);
 };
 } // namespace engine::graphics::detail

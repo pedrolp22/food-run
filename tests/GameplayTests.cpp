@@ -84,10 +84,10 @@ void gameplayTests() {
     CHECK(state.entities.empty() && state.collectEffects.size() == 1);
     const auto pickedUp = state.collectEffects.front();
     CHECK(pickedUp.time == state.time && pickedUp.age == 0); // Feedback exists in the collision update itself.
-    CHECK(pickedUp.textureIndex == 2 && pickedUp.spawnTime == .6f);
-    CHECK(pickedUp.z == pickupZ && pickedUp.lane == 1);
+    CHECK(pickedUp.item.textureIndex == 2 && pickedUp.item.spawnTime == .6f);
+    CHECK(pickedUp.item.z == pickupZ && pickedUp.item.lane == 1);
     // The last bad-food pickup must finish its burst even when it ends the game.
-    state.gameOver = true;
+    state.gameOverReason = GameOverReason::UnhealthyFood;
     updateCollectEffects(state, kCollectBurstDuration * .5f);
     CHECK(state.collectEffects.size() == 1 && near(state.collectEffects.front().age, kCollectBurstDuration * .5f));
     CHECK(state.time == 4.75f && state.collectEffects.front().time == pickedUp.time);
@@ -100,9 +100,11 @@ void gameplayTests() {
     for (int i = 0; i < 3; ++i) {
         state.entities = {{EntityType::SlowCollectible, 1, kPlayerZ, .3f, i}};
         resolveCollisions(state);
-        CHECK(state.collectEffects.back().textureIndex == i && state.collectEffects.back().age == 0);
+        CHECK(state.collectEffects.back().item.textureIndex == i && state.collectEffects.back().age == 0);
+        CHECK(state.collectEffects.back().lostHeart == kMaxHealth - 1 - i);
     }
-    CHECK(state.gameOver && state.purpleStreak == 3 && near(state.speed, 4.6f));
+    CHECK(state.gameOver() && state.gameOverReason == GameOverReason::UnhealthyFood && state.health == 0 &&
+          near(state.speed, 4.6f));
     state = GameState{};
     state.speed = kMinSpeed;
     state.entities = {{EntityType::SlowCollectible, 1, kPlayerZ}};
@@ -111,17 +113,47 @@ void gameplayTests() {
     state.speed = kMaxSpeed;
     state.entities = {{EntityType::ScoreCollectible, 1, kPlayerZ}};
     resolveCollisions(state);
-    CHECK(state.speed == kMaxSpeed && state.purpleStreak == 0);
+    CHECK(state.speed == kMaxSpeed && state.health == kMaxHealth && state.healthyFoods == 1);
     state = GameState{};
     state.entities = {{EntityType::Obstacle, 0, kPlayerZ}};
     resolveCollisions(state);
-    CHECK(!state.gameOver);
+    CHECK(!state.gameOver());
     state.entities = {{EntityType::Obstacle, 1, kPlayerZ + kCollisionZRange + 0.01f}};
     resolveCollisions(state);
-    CHECK(!state.gameOver);
+    CHECK(!state.gameOver());
+    state.entities.front().z = std::numeric_limits<float>::quiet_NaN();
+    resolveCollisions(state);
+    CHECK(!state.gameOver());
     state.entities.front().z = kPlayerZ;
     resolveCollisions(state);
-    CHECK(state.gameOver);
+    CHECK(state.gameOver() && state.gameOverReason == GameOverReason::Obstacle);
+
+    // One pass can collect several items. Preserve the order of effects and remaining objects.
+    state = GameState{};
+    state.entities = {{EntityType::SlowCollectible, 1, kPlayerZ},
+                      {EntityType::Obstacle, 2, kPlayerZ},
+                      {EntityType::ScoreCollectible, 1, kPlayerZ},
+                      {EntityType::Obstacle, 0, kPlayerZ}};
+    resolveCollisions(state);
+    CHECK(state.entities.size() == 2 && state.entities[0].lane == 2 && state.entities[1].lane == 0);
+    CHECK(state.collectEffects.size() == 2 && state.collectEffects[0].item.type == EntityType::SlowCollectible);
+    CHECK(state.collectEffects[1].item.type == EntityType::ScoreCollectible);
+    CHECK(state.collectEffects[1].lostHeart == -1);
+    CHECK(!state.gameOver() && state.health == kMaxHealth && state.score == 100 && state.healthyFoods == 1);
+
+    GameState milestones;
+    milestones.addScore(kScoreMilestoneInterval - 50);
+    CHECK(milestones.scoreMilestoneTime < 0);
+    milestones.time = 3;
+    milestones.entities = {{EntityType::ScoreCollectible, kCenterLane, kPlayerZ}};
+    resolveCollisions(milestones);
+    CHECK(milestones.scoreMilestoneTime == 3);
+    milestones.time = 4;
+    milestones.addScore(100);
+    CHECK(milestones.scoreMilestoneTime == 3);
+    milestones.time = 5;
+    milestones.addScore(kScoreMilestoneInterval);
+    CHECK(milestones.scoreMilestoneTime == 5);
 
     Simulation first(1234), second(1234);
     for (int frame = 0; frame < 1500; ++frame) {
@@ -133,7 +165,7 @@ void gameplayTests() {
         second.update(1.0f / 60.0f);
         const auto& a = first.state();
         const auto& b = second.state();
-        CHECK(a.score == b.score && a.gameOver == b.gameOver && a.playerX == b.playerX && a.time == b.time);
+        CHECK(a.score == b.score && a.gameOverReason == b.gameOverReason && a.playerX == b.playerX && a.time == b.time);
         CHECK(a.dayNight.nightBlend() == b.dayNight.nightBlend());
         CHECK(a.entities.size() == b.entities.size());
         for (std::size_t i = 0; i < a.entities.size(); ++i) {

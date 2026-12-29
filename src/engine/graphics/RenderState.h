@@ -14,7 +14,7 @@ namespace engine::graphics::detail {
 class RenderState {
   public:
     void reset() {
-        activeUnit_ = unknown;
+        glActiveTexture(GL_TEXTURE0);
         program_ = nullptr;
         textures_.fill(unknown);
         cubemaps_.fill(unknown);
@@ -36,18 +36,17 @@ class RenderState {
             program_ = &*found;
         }
     }
-    void activeTexture(GLenum unit) {
-        if (activeUnit_ != unit) {
-            glActiveTexture(unit);
-            activeUnit_ = unit;
-        }
-    }
-    void bindTexture(GLenum target, GLuint id) {
-        auto& bound = (target == GL_TEXTURE_2D ? textures_ : cubemaps_)[activeUnit_ - GL_TEXTURE0];
-        if (bound != id) {
-            glBindTexture(target, id);
-            bound = id;
-        }
+    // Keep unit zero active between calls for uploads, allocation and mip generation.
+    void bindTexture(GLuint unit, GLenum target, GLuint id) {
+        auto& bound = (target == GL_TEXTURE_2D ? textures_ : cubemaps_)[unit];
+        if (bound == id)
+            return;
+        if (unit)
+            glActiveTexture(GL_TEXTURE0 + unit);
+        glBindTexture(target, id);
+        if (unit)
+            glActiveTexture(GL_TEXTURE0);
+        bound = id;
     }
     void bindSampler(GLuint unit, GLuint id) {
         if (samplers_[unit] != id) {
@@ -55,10 +54,16 @@ class RenderState {
             samplers_[unit] = id;
         }
     }
-    // RenderTarget allocation and mip generation bind directly on the active unit.
-    void forgetTextureBinding(GLenum target) {
-        (target == GL_TEXTURE_2D ? textures_ : cubemaps_)[activeUnit_ - GL_TEXTURE0] = unknown;
+    // A previous view or the caller may still have a render target bound for sampling.
+    void clearViewBindings() {
+        for (GLuint unit = 0; unit < samplers_.size(); ++unit) {
+            bindSampler(unit, 0);
+            if (unit <= 1 || unit >= 6)
+                bindTexture(unit, unit == 6 ? GL_TEXTURE_CUBE_MAP : GL_TEXTURE_2D, 0);
+        }
     }
+    // RenderTarget allocation and mip generation bind directly on unit zero.
+    void forgetTextureBinding(GLenum target) { (target == GL_TEXTURE_2D ? textures_ : cubemaps_)[0] = unknown; }
     void uniform1i(GLint location, GLint value) {
         if (changed(location, {static_cast<std::uint32_t>(value), 0, 0, 0})) {
             glUniform1i(location, value);
@@ -102,8 +107,7 @@ class RenderState {
     };
     std::vector<Program> programs_;
     Program* program_ = nullptr;
-    std::array<GLuint, 14> textures_{}, cubemaps_{}, samplers_{};
-    GLenum activeUnit_ = unknown;
+    std::array<GLuint, 15> textures_{}, cubemaps_{}, samplers_{};
 
     static std::uint32_t bits(GLfloat value) { return std::bit_cast<std::uint32_t>(value); }
     bool changed(GLint location, std::array<std::uint32_t, 4> value) {

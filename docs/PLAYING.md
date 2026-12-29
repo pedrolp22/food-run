@@ -1,38 +1,58 @@
 Food Run
 ========
 
-Extract the entire ZIP into a writable folder. Keep the assets folder beside the
-executable. No source code, compiler, SDL installation or installer is needed.
+Extract the ZIP into a writable folder. Keep the assets folder beside the game.
+You need a desktop display and a graphics driver that supports OpenGL 3.3.
 
-Windows (64-bit): open foodrun.exe.
-Linux (64-bit): run ./foodrun. If your archive tool removes executable permission,
-run chmod +x foodrun first. Official Linux builds target Ubuntu 22.04 and newer
-compatible distributions with glibc 2.35 or newer.
+- Windows x64 — Open foodrun.exe.
+- Linux x86-64 — Run ./foodrun. If needed, run chmod +x foodrun first.
+  The Linux build requires glibc 2.35 or newer, as shipped with Ubuntu 22.04.
 
-A desktop display and an OpenGL 3.3-capable graphics driver are required on both
-platforms. Install graphics drivers through your operating system or GPU vendor.
+How to play
+-----------
 
-Controls
+Use A and D or the left and right arrow keys to change lanes. Distance earns
+points. Follow the colored rings around food to decide what to collect.
+
+- Green gives 100 points, more speed and one heart, up to three.
+- Red slows you down and costs one heart.
+- Hitting a cone or barrier ends the run, even with hearts left.
+
+The sky changes between day and night every 5,000 points. At the end of a run,
+choose Play Again or Main Menu when the score panel settles.
+
+Menus and controls
+------------------
+
+Press Esc or controller Start to pause. Choose Resume, Restart, Graphics or
+Quit. Quit lets you return to the main menu, exit to the desktop or cancel.
+
+- Keyboard — W/S or Up/Down selects a row. A/D or Left/Right changes a value.
+  Enter or Space confirms. Esc or Backspace goes back.
+- Mouse — Point or scroll to select. Left-click to confirm.
+- Controller — Use the D-pad in menus, A to confirm and B to go back.
+
+Graphics
 --------
-A/D or Left/Right: change lanes.
-Esc: exit during play.
-Menus: W/S or Up/Down to select, Left/Right to adjust, Enter/Space to activate,
-Esc/Backspace to go back. Mouse and controller input are also supported.
 
-Collect healthy food, avoid obstacles, and keep running. Graphics options include
-quality presets, render scale, VSync, shadows, reflections, ambient occlusion,
-material detail, foliage particles and an optional PSX-inspired retro mode.
-Settings are stored in game.cfg beside the executable. Delete that file to reset
-preferences. Keep the game folder writable if you want settings to persist.
+Open Options on the title screen or Graphics while paused. Changes appear
+immediately. Try a lower quality preset if the game runs slowly. Advanced lets
+you adjust shadows, reflections, ambient occlusion, material detail and leaves.
+
+Normal offers resolution scaling and anti-aliasing. Retro keeps the window
+shape and draws the world with larger pixels. Both styles keep the menus
+and counters at full resolution.
+
+VSync requests one frame per display refresh. Unavailable means the driver
+could not enable it. Close the game and delete game.cfg to reset the settings.
 
 License and source
 ------------------
-Food Run's original code is free software under GNU GPL version 3 or, at your
-option, any later version. See LICENSE. Distributed without warranty.
-Third-party models and libraries retain their own licenses; see
-THIRD_PARTY_NOTICES.md, licenses/, and assets/models/*/license.txt. The road barrier
-model is licensed for noncommercial use only.
 
-Project and matching source releases: https://github.com/pedrolp22/foodrun
-Each release provides foodrun-<version>-source.zip alongside the binary ZIPs.
-If the repository has not been renamed yet, use https://github.com/pedrolp22/subway.
+The original code is available under GNU GPL version 3 or later, without
+warranty. See LICENSE. Third-party assets have separate terms, including a
+noncommercial license for the road barrier. See THIRD_PARTY_NOTICES.md,
+the licenses folder and the license files under assets/models.
+
+Download the matching source ZIP from the same release as the game.
+https://github.com/pedrolp22/food-run/releases

@@ -14,12 +14,14 @@ void RenderSettings::validate() const {
         throw std::invalid_argument("World reflection map size must be nonnegative");
     }
     if (planarReflectionSize < 0 || maxPlanarReflections < 0 || maxDistantPlanarUpdatesPerFrame < 0 ||
-        distantPlanarReflectionSize <= 0 || !std::isfinite(distantPlanarReflectionUpdateSeconds) ||
-        distantPlanarReflectionUpdateSeconds < 0 || !std::isfinite(planarReflectionDistance) ||
-        planarReflectionDistance <= 0 || !std::isfinite(planarReflectionFadeDistance) ||
-        planarReflectionFadeDistance < 0 || !std::isfinite(planarReflectionBlendSeconds) ||
-        planarReflectionBlendSeconds < 0 || !std::isfinite(nearPlanarReflectionDistance) ||
-        nearPlanarReflectionDistance < 0 || !std::isfinite(distantPlanarReflectionDetailDistance) ||
+        maxPlanarUpdatesPerFrame < 0 || maxPlanarPixelsPerFrame < 0 || distantPlanarReflectionSize <= 0 ||
+        !std::isfinite(distantPlanarReflectionUpdateSeconds) || distantPlanarReflectionUpdateSeconds < 0 ||
+        !std::isfinite(planarReflectionDistance) || planarReflectionDistance <= 0 ||
+        !std::isfinite(planarReflectionFadeDistance) || planarReflectionFadeDistance < 0 ||
+        !std::isfinite(planarReflectionBlendSeconds) || planarReflectionBlendSeconds < 0 ||
+        !std::isfinite(planarReflectionTransitionSeconds) || planarReflectionTransitionSeconds < 0 ||
+        !std::isfinite(nearPlanarReflectionDistance) || nearPlanarReflectionDistance < 0 ||
+        !std::isfinite(distantPlanarReflectionDetailDistance) ||
         distantPlanarReflectionDetailDistance <= nearPlanarReflectionDistance) {
         throw std::invalid_argument("Invalid planar reflection size, distance, fade or update interval");
     }
@@ -52,5 +54,11 @@ void RenderSettings::validate() const {
         !std::isfinite(ambientOcclusionBias) || ambientOcclusionBias < 0 || ambientOcclusionBias > 0.25f) {
         throw std::invalid_argument("Ambient occlusion radius, strength or bias is outside its supported range");
     }
+    if (!std::isfinite(outlineStrength) || outlineStrength < 0 || outlineStrength > 1)
+        throw std::invalid_argument("Outline strength must be in [0, 1]");
+    if (outlineWidth < 1 || outlineWidth > 3)
+        throw std::invalid_argument("Outline width must be between 1 and 3 pixels");
+    if (!std::isfinite(celShadingStrength) || celShadingStrength < 0 || celShadingStrength > 1)
+        throw std::invalid_argument("Cel shading strength must be in [0, 1]");
 }
 } // namespace engine::graphics

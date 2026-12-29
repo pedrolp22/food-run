@@ -86,9 +86,12 @@ void WorldScene::addGrassPatch(float side, float innerX, float startZ, int colum
             }
             const float tileWidth = columnDistance(column) - columnDistance(firstColumn);
             const auto p = groundPoint((columnDistance(firstColumn) + tileWidth * .5f) / kGrassTileSize, row + .5f);
-            auto& tile =
-                addTexturedQuad(assets_.texture(TextureId::Grass), {p.x, p.y, p.z, tileWidth, kGrassTileSize, 1},
-                                Face::Top, tileWidth / kGrassTileSize, 1, {0, 1, 0});
+            Quad tile;
+            tile.texture = &assets_.texture(TextureId::Grass);
+            tile.materialTextures = assets_.materialTextures(TextureId::Grass);
+            tile.textureScale = {tileWidth / kGrassTileSize, 1};
+            tile.worldSize = {tileWidth, kGrassTileSize};
+            tile.model = multiply(translation(p), multiply(rotateX(kPi * .5f), scale({tileWidth, kGrassTileSize, 1})));
             track_.bendSegment(tile.model, p.z, kGrassTileSize, 1);
             if (buildingWall) {
                 tile.model.values[4] = 0;
@@ -103,6 +106,7 @@ void WorldScene::addGrassPatch(float side, float innerX, float startZ, int colum
             tile.pbrSurface = true;
             tile.surfaceMaterial = {1, 0, 1}; // Rough tufts and recessed dirt use their generated per-texel finish.
             tile.castsShadow = false;
+            scene_.objects.emplace_back(tile);
         }
     }
     if (!fenced) {

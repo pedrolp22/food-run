@@ -121,12 +121,6 @@ def surface_pixel(rgb, profile):
         # above the cement. Retain intermediate cement variation, too.
         relief = 0.13 + 0.12 * grain - 0.13 * dirt + 0.04 * (light - 0.5)
         return (1 - 0.16 * dirt, roughness, 1, reflection), relief
-    if profile == "masonry":
-        saturation = max(r, g, b) - min(r, g, b)
-        mortar = (1 - smoothstep(0.08, 0.22, saturation)) * smoothstep(0.55, 0.85, light)
-        roughness = (0.94 - 0.20 * saturation * light) * (1 - mortar) + 0.98 * mortar
-        reflection = (0.48 + 0.35 * saturation) * (1 - mortar) + 0.32 * mortar
-        return (0.92 + 0.08 * smoothstep(0.12, 0.35, light), roughness, 1, reflection), 0.07 + 0.06 * light
     if profile == "roof":
         dirt = 1 - smoothstep(0.18, 0.44, light)
         return (1 - 0.12 * dirt, 0.90 + 0.09 * dirt, 1, 0.58 - 0.28 * dirt), 0.09 - 0.05 * dirt
@@ -287,7 +281,7 @@ def build(source, destination, profile, normal=False, max_dimension=None, repeat
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--texture", type=Path, help="Generate maps for one source texture instead of the game catalog.")
-    parser.add_argument("--profile", choices=["road", "concrete", "masonry", "roof", "skyscraper",
+    parser.add_argument("--profile", choices=["road", "concrete", "roof", "skyscraper",
                                              "brick_window", "brick_wall", "brick_door", "wood", "metal", "coated",
                                              "grass", "fence", "leaf", "tree"])
     parser.add_argument("--output-dir", type=Path, help="Override the catalog's map destinations.")
@@ -310,7 +304,7 @@ def main():
         parser.error("--profile requires --texture")
     for source, profile in [("textures/road.png", "road"), ("textures/sidewalk.png", "concrete"),
                             ("textures/concretetiles.png", "concrete"),
-                            ("wall_brick.png", "masonry"), ("textures/skyscraper/building_top.png", "roof")]:
+                            ("textures/skyscraper/building_top.png", "roof")]:
         filename = Path(source).stem
         build(ROOT / source, (args.output_dir or ROOT / "materials") / (filename + "_surface.png"), profile,
               normal=True, normal_strength=args.normal_strength)

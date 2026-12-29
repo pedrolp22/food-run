@@ -8,6 +8,7 @@ uniform vec2 uCloudSettings[3];
 // Horizontal scatter, elevation scatter (radians), scale variation and concave bow.
 uniform vec4 uCloudVariation[3];
 uniform vec2 uCloudWarp[3]; // UV billowing strength and speed.
+uniform vec2 uCloudBounds[3]; // Maximum longitude offset in radians and highest visible ray Y.
 uniform vec3 uCloudSkyTop;
 uniform vec3 uCloudSkyHorizon;
 uniform vec3 uCloudTint;
@@ -27,9 +28,13 @@ float authoredSkyRandom(uint key) {
     return float((key ^ (key >> 16u)) & 65535u) / 65535.0;
 }
 
-vec4 cloudSprite(sampler2D cloudTexture, vec2 direction, vec4 placement, vec2 settings,
-                 vec4 variation, vec2 warp, uint layer) {
-    if (settings.y <= 0.0) { return vec4(0.0); }
+vec4 cloudSprite(sampler2D cloudTexture, vec3 direction, int layer) {
+    vec2 settings = uCloudSettings[layer];
+    vec2 bounds = uCloudBounds[layer];
+    if (settings.y <= 0.0 || direction.y > bounds.y) { return vec4(0.0); }
+    vec4 placement = uCloudLayouts[layer];
+    vec4 variation = uCloudVariation[layer];
+    vec2 warp = uCloudWarp[layer];
     float longitude = direction.x + settings.x;
     float slot = floor(longitude / placement.y);
     float slotCount = round(1.0 / placement.y);
@@ -38,10 +43,11 @@ vec4 cloudSprite(sampler2D cloudTexture, vec2 direction, vec4 placement, vec2 se
     for (int neighbor = -1; neighbor <= 1; ++neighbor) {
         if ((slotCount == 1.0 && neighbor != 0) || (slotCount == 2.0 && neighbor == -1)) { continue; }
         float cell = slot + float(neighbor);
-        uint key = uint(mod(cell, slotCount)) + layer * 613u;
+        uint key = uint(mod(cell, slotCount)) + uint(layer) * 613u;
         float scatter = (authoredSkyRandom(key + 13u) * 2.0 - 1.0) * variation.x;
         float delta = (longitude - (cell + 0.5 + scatter) * placement.y) * 6.2831853;
         delta = mod(delta + 3.14159265, 6.2831853) - 3.14159265;
+        if (abs(delta) > bounds.x) { continue; }
         float scale = 1.0 + (authoredSkyRandom(key + 71u) * 2.0 - 1.0) * variation.z;
         float center = clamp(placement.z + (authoredSkyRandom(key + 37u) * 2.0 - 1.0) * variation.y,
                              0.025, 1.25);
@@ -49,7 +55,7 @@ vec4 cloudSprite(sampler2D cloudTexture, vec2 direction, vec4 placement, vec2 se
         float sinCenter = sin(center), cosCenter = cos(center);
         if (abs(delta) > halfWidth * 1.5 / max(cosCenter, 0.25)) { continue; }
         float halfHeight = clamp(placement.w * 0.5 * scale, 0.001, 1.3);
-        float sinElevation = sin(direction.y), cosElevation = cos(direction.y);
+        float sinElevation = direction.y, cosElevation = direction.z;
         float facing = sinElevation * sinCenter + cosElevation * cosCenter * cos(delta);
         if (facing <= 0.05) { continue; }
         // Project the world ray onto each cloud's local sky tangent plane. The
@@ -136,18 +142,17 @@ vec3 sampleCloudSky(vec3 ray) {
     float elevation = sqrt(clamp(ray.y, 0.0, 1.0));
     vec3 color = mix(uCloudSkyHorizon, uCloudSkyTop, smoothstep(0.0, 0.85, elevation));
     if (ray.y <= 0.0) { return color; }
-    float longitude = dot(ray.xz, ray.xz) > 0.000001 ? atan(ray.x, -ray.z) : 0.0;
-    vec2 direction = vec2(longitude / 6.2831853 + 0.5, asin(clamp(ray.y, 0.0, 1.0)));
+    float horizontal = dot(ray.xz, ray.xz);
+    float longitude = horizontal > 0.000001 ? atan(ray.x, -ray.z) : 0.0;
+    // A unit ray already contains the sine and cosine of its elevation.
+    vec3 direction = vec3(longitude / 6.2831853 + 0.5, ray.y, sqrt(horizontal));
     // Distant layers sit behind the shaded foreground artwork. Transparent
     // pixels reveal the gradient, rather than drawing opaque image rectangles.
     color = min(color + authoredStars(ray), vec3(1.0)); // Clouds pass in front of fixed, twinkling stars.
     color = authoredMoon(ray, color);
-    vec4 farCloud = cloudSprite(uCloudTextures[2], direction, uCloudLayouts[2], uCloudSettings[2],
-                               uCloudVariation[2], uCloudWarp[2], 2u);
-    vec4 midCloud = cloudSprite(uCloudTextures[1], direction, uCloudLayouts[1], uCloudSettings[1],
-                               uCloudVariation[1], uCloudWarp[1], 1u);
-    vec4 nearCloud = cloudSprite(uCloudTextures[0], direction, uCloudLayouts[0], uCloudSettings[0],
-                                uCloudVariation[0], uCloudWarp[0], 0u);
+    vec4 farCloud = cloudSprite(uCloudTextures[2], direction, 2);
+    vec4 midCloud = cloudSprite(uCloudTextures[1], direction, 1);
+    vec4 nearCloud = cloudSprite(uCloudTextures[0], direction, 0);
     color = color * (1.0 - farCloud.a) + farCloud.rgb;
     color = color * (1.0 - midCloud.a) + midCloud.rgb;
     return color * (1.0 - nearCloud.a) + nearCloud.rgb;

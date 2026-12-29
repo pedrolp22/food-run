@@ -10,14 +10,7 @@ TrackCurve::TrackCurve(TrackCurveSettings settings) : settings_(settings) {
 }
 
 float TrackCurve::ease(float z) const {
-    const float anchorZ = settings_.anchorZ;
-    const float rampDistance = settings_.rampDistance;
-    const float dz = anchorZ - z;
-    if (dz <= 0.0f) {
-        return 0.0f;
-    }
-    const float ramp = std::min(dz / rampDistance, 1.0f);
-    return ramp * ramp * (3.0f - 2.0f * ramp);
+    return smoothstep(0, settings_.rampDistance, settings_.anchorZ - z);
 }
 
 float TrackCurve::drop(float z) const {
@@ -57,9 +50,11 @@ void TrackCurve::bendSegment(Mat4& model, float z, float length, int axis) const
     const float nearZ = z + length * 0.5f;
     const float farZ = z - length * 0.5f;
     // Adjacent segments share endpoints, so receivers have no steps or shadow seams.
-    model.values[axis * 4] = offset(nearZ) - offset(farZ);
-    model.values[axis * 4 + 1] = drop(farZ) - drop(nearZ);
-    model.values[12] += (offset(nearZ) + offset(farZ)) * 0.5f - offset(z);
-    model.values[13] += drop(z) - (drop(nearZ) + drop(farZ)) * 0.5f;
+    const float nearX = offset(nearZ), farX = offset(farZ);
+    const float nearDrop = drop(nearZ), farDrop = drop(farZ);
+    model.values[axis * 4] = nearX - farX;
+    model.values[axis * 4 + 1] = farDrop - nearDrop;
+    model.values[12] += (nearX + farX) * .5f - offset(z);
+    model.values[13] += drop(z) - (nearDrop + farDrop) * .5f;
 }
 } // namespace engine::math

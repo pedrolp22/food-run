@@ -1,26 +1,15 @@
+#include "TempDirectory.h"
 #include "TestSupport.h"
 #include "engine/assets/AlphaDistanceField.h"
 #include "engine/assets/GltfLoader.h"
 #include "engine/assets/SpriteGeometry.h"
 #include "engine/math/Math.h"
-#include <chrono>
 #include <cstdint>
 #include <fstream>
 #include <limits>
 
 void skinningAssetChecks();
 namespace {
-struct Fixture {
-    std::filesystem::path directory =
-        std::filesystem::temp_directory_path() /
-        ("subway-assets-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-    Fixture() { std::filesystem::create_directory(directory); }
-    ~Fixture() {
-        std::error_code error;
-        std::filesystem::remove_all(directory, error);
-    }
-    void json(const std::string& contents) const { std::ofstream(directory / "scene.gltf") << contents; }
-};
 void replace(std::string& value, const std::string& from, const std::string& to) {
     const auto index = value.find(from);
     CHECK(index != std::string::npos);
@@ -84,6 +73,14 @@ void spriteGeometryChecks() {
     const auto pair = extrudeSprite(adjacent, 2, 1);
     // Two textured faces plus six perimeter walls; no wall between opaque neighbors.
     CHECK(pair.indices.size() == 8 * 6);
+    const std::array<std::uint8_t, 2> leftMask{1, 0};
+    const auto left = extrudeSprite(adjacent, 2, 1, leftMask);
+    CHECK(left.indices.size() == 6 * 6);
+    for (std::size_t i = 0; i < left.vertices.size(); i += SpriteGeometry::stride) {
+        CHECK(left.vertices[i] >= -.5f && left.vertices[i] <= 0); // Keep the original pivot, including the cut wall.
+        CHECK(left.vertices[i + 3] <= .5f);
+    }
+    checkThrows([&] { extrudeSprite(adjacent, 2, 1, std::span(leftMask).first<1>()); });
     const std::array<std::uint8_t, 9> ring = {255, 255, 255, 255, 0, 255, 255, 255, 255};
     const auto hollow = extrudeSprite(ring, 3, 3);
     CHECK(hollow.indices.size() == (2 + 12 + 4) * 6); // Includes the hole's four inner walls.
@@ -144,11 +141,11 @@ void assetTests() {
         }
         CHECK(near(low, 0) && near(high, 2));
     }
-    Fixture fixture;
+    TempDirectory fixture;
     constexpr float vertices[] = {0, 0, 0, 1, 0, 0, 0, 1, 0};
     constexpr std::uint16_t indices[] = {0, 1, 2};
     {
-        std::ofstream binary(fixture.directory / "mesh.bin", std::ios::binary);
+        std::ofstream binary(fixture.path / "mesh.bin", std::ios::binary);
         binary.write(reinterpret_cast<const char*>(vertices), sizeof(vertices));
         binary.write(reinterpret_cast<const char*>(indices), sizeof(indices));
     }
@@ -158,8 +155,8 @@ void assetTests() {
 "accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"},
 {"bufferView":1,"componentType":5123,"count":3,"type":"SCALAR"}],
 "meshes":[{"primitives":[{"attributes":{"POSITION":0},"indices":1}]}]})";
-    const auto path = fixture.directory / "scene.gltf";
-    fixture.json(json);
+    const auto path = fixture.path / "scene.gltf";
+    writeText(path, json);
     const auto triangle = loadGltf(path);
     CHECK(triangle.primitives.size() == 1);
     CHECK(near(triangle.primitives[0].vertices[5], 1));
@@ -168,23 +165,23 @@ void assetTests() {
     replace(materialJson, "\"indices\":1", "\"indices\":1,\"material\":0");
     materialJson.insert(materialJson.size() - 1,
                         R"(,"materials":[{"pbrMetallicRoughness":{"roughnessFactor":0.28,"metallicFactor":0.6}}])");
-    fixture.json(materialJson);
+    writeText(path, materialJson);
     const auto material = loadGltf(path).primitives[0].material;
     CHECK(near(material.roughness, .28f) && near(material.metallic, .6f));
     CHECK(material.alphaCutoff == 0 && !material.doubleSided && !material.baseTextureNearest);
     auto maskedJson = materialJson;
     replace(maskedJson,
             "\"pbrMetallicRoughness\":", "\"alphaMode\":\"MASK\",\"doubleSided\":true,\"pbrMetallicRoughness\":");
-    fixture.json(maskedJson);
+    writeText(path, maskedJson);
     CHECK(near(loadGltf(path).primitives[0].material.alphaCutoff, .5f));
     CHECK(loadGltf(path).primitives[0].material.doubleSided);
     replace(maskedJson, "\"alphaMode\":\"MASK\"", "\"alphaMode\":\"MASK\",\"alphaCutoff\":0.3");
-    fixture.json(maskedJson);
+    writeText(path, maskedJson);
     CHECK(near(loadGltf(path).primitives[0].material.alphaCutoff, .3f));
     for (const char* invalid : {"-0.1", "1.1", "false", "\"cutout\""}) {
         auto invalidMask = maskedJson;
         replace(invalidMask, "\"alphaCutoff\":0.3", std::string("\"alphaCutoff\":") + invalid);
-        fixture.json(invalidMask);
+        writeText(path, invalidMask);
         checkThrows([&] { loadGltf(path); });
     }
     const auto tree = loadGltf(std::filesystem::path(TEST_ASSET_DIR) / "models/tree/scene.gltf");
@@ -195,11 +192,11 @@ void assetTests() {
     for (const char* invalidFactor : {"-0.1", "1.1", "true", "\"smooth\""}) {
         auto invalidMaterial = materialJson;
         replace(invalidMaterial, "0.28", invalidFactor);
-        fixture.json(invalidMaterial);
+        writeText(path, invalidMaterial);
         checkThrows([&] { loadGltf(path); });
         invalidMaterial = materialJson;
         replace(invalidMaterial, "0.6", invalidFactor);
-        fixture.json(invalidMaterial);
+        writeText(path, invalidMaterial);
         checkThrows([&] { loadGltf(path); });
     }
     const auto bench = loadGltf(std::filesystem::path(TEST_ASSET_DIR) / "models/bench/scene.gltf");
@@ -219,7 +216,7 @@ void assetTests() {
         auto invalidEmission = materialJson;
         replace(invalidEmission, "\"pbrMetallicRoughness\":",
                 std::string("\"emissiveFactor\":") + invalid + ",\"pbrMetallicRoughness\":");
-        fixture.json(invalidEmission);
+        writeText(path, invalidEmission);
         checkThrows([&] { loadGltf(path); });
     }
     for (const char* invalid : {"-1", "1e40", "true"}) {
@@ -227,14 +224,14 @@ void assetTests() {
         replace(invalidEmission, "\"pbrMetallicRoughness\":",
                 std::string("\"extensions\":{\"KHR_materials_emissive_strength\":{\"emissiveStrength\":") + invalid +
                     "}},\"pbrMetallicRoughness\":");
-        fixture.json(invalidEmission);
+        writeText(path, invalidEmission);
         checkThrows([&] { loadGltf(path); });
     }
     // External material images share UV0 and retain linear data/scales separately from albedo.
-    Fixture mappedFixture;
+    TempDirectory mappedFixture;
     constexpr float uv[] = {0, 0, 1, 0, 0, 1};
     {
-        std::ofstream binary(mappedFixture.directory / "mesh.bin", std::ios::binary);
+        std::ofstream binary(mappedFixture.path / "mesh.bin", std::ios::binary);
         binary.write(reinterpret_cast<const char*>(vertices), sizeof(vertices));
         binary.write(reinterpret_cast<const char*>(indices), sizeof(indices));
         constexpr std::uint16_t padding = 0; // Align FLOAT UVs to four bytes.
@@ -255,13 +252,13 @@ void assetTests() {
 "materials":[{"pbrMetallicRoughness":{"baseColorTexture":{"index":0},"metallicRoughnessTexture":{"index":1},
 "roughnessFactor":0.8,"metallicFactor":0.6},"normalTexture":{"index":2,"scale":0.35},
 "occlusionTexture":{"index":1,"strength":0.5}}])");
-    mappedFixture.json(mappedJson);
-    const auto mappedPath = mappedFixture.directory / "scene.gltf";
+    const auto mappedPath = mappedFixture.path / "scene.gltf";
+    writeText(mappedPath, mappedJson);
     const auto mapped = loadGltf(mappedPath).primitives.front().material;
-    CHECK(mapped.baseTexture == mappedFixture.directory / "color.png");
-    CHECK(mapped.metallicRoughnessTexture == mappedFixture.directory / "surface.png");
+    CHECK(mapped.baseTexture == mappedFixture.path / "color.png");
+    CHECK(mapped.metallicRoughnessTexture == mappedFixture.path / "surface.png");
     CHECK(mapped.occlusionTexture == mapped.metallicRoughnessTexture);
-    CHECK(mapped.normalTexture == mappedFixture.directory / "normal.png");
+    CHECK(mapped.normalTexture == mappedFixture.path / "normal.png");
     CHECK(near(mapped.normalScale, .35f) && near(mapped.occlusionStrength, .5f));
     CHECK(!mapped.packedReflectivity); // Standard glTF data must ignore alpha in a metallic-roughness map.
     for (const auto& [from, to] :
@@ -269,13 +266,13 @@ void assetTests() {
           std::pair{"\"index\":2", "\"index\":9999"}, std::pair{"\"index\":2", "\"index\":2,\"texCoord\":1"}}) {
         auto invalidMap = mappedJson;
         replace(invalidMap, from, to);
-        mappedFixture.json(invalidMap);
+        writeText(mappedPath, invalidMap);
         checkThrows([&] { loadGltf(mappedPath); });
     }
     const auto invalid = [&](const std::string& from, const std::string& to) {
         auto changed = json;
         replace(changed, from, to);
-        fixture.json(changed);
+        writeText(path, changed);
         checkThrows([&] { loadGltf(path); });
     };
     invalid("\"byteOffset\":36", "\"byteOffset\":9999");
@@ -285,9 +282,9 @@ void assetTests() {
     invalid("\"mesh\":0", "\"mesh\":0,\"children\":[0]");
     invalid("\"mesh\":0", "\"mesh\":0,\"scale\":[1]");
     invalid("\"count\":3", "\"count\":xyz");
-    fixture.json("{unfinished");
+    writeText(path, "{unfinished");
     checkThrows([&] { loadGltf(path); });
     checkThrows([&] { loadGltf(path, 0); });
     checkThrows([&] { loadGltf(path, std::numeric_limits<float>::infinity()); });
-    checkThrows([&] { loadGltf(fixture.directory / "missing.gltf"); });
+    checkThrows([&] { loadGltf(fixture.path / "missing.gltf"); });
 }

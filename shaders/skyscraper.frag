@@ -4,7 +4,9 @@ in vec2 vTexCoord;
 noperspective in vec2 vAffineTexCoord;
 in vec2 vFacadeUv;
 in vec3 vWorldPosition;
-out vec4 FragColor;
+in vec3 vPlanarPosition;
+in vec3 vPreviousPlanarPosition;
+layout(location = 0) out vec4 FragColor;
 
 uniform sampler2D uTexture;
 uniform float uLod;
@@ -31,14 +33,39 @@ uniform bool uHasWorldReflection;
 uniform float uWorldReflectionMaxLod;
 uniform sampler2D uPlanarReflection;
 uniform bool uHasPlanarReflection;
-uniform mat4 uPlanarReflectionViewProjection;
 uniform float uPlanarReflectionMaxLod;
 uniform float uPlanarReflectionStrength;
 uniform vec2 uPlanarReflectionTextureScale;
+uniform sampler2D uPreviousPlanarReflection;
+uniform float uPreviousPlanarReflectionMaxLod;
+uniform vec2 uPreviousPlanarReflectionTextureScale;
+uniform float uPlanarReflectionTransition;
 uniform float uWindowReflectance;
 uniform float uWindowBackingTint;
 uniform bool uHasSkyPanorama;
 uniform float uSkyPanoramaNight;
+
+vec4 samplePlanarCapture(sampler2D image, vec3 position, vec2 textureScale, float maxLod, float roughness,
+                         float glass, out float coverage) {
+    // Use the capture's mirrored projection and differentiate before any per-pixel early return.
+    vec2 uv = position.xy / max(position.z, 0.00001) * 0.5 + 0.5;
+    vec2 uvFootprint = fwidth(uv);
+    coverage = 0.0;
+    if (glass <= 0.0 || position.z <= 0.0 || any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0)))) {
+        return vec4(0.0);
+    }
+    vec2 allocation = vec2(textureSize(image, 0));
+    vec2 viewSize = allocation * textureScale;
+    vec2 footprint = uvFootprint * viewSize;
+    float pixelLod = log2(max(1.0, max(footprint.x, footprint.y)));
+    float lod = min(max(pixelLod, (roughness * roughness) * maxLod), maxLod);
+    // The pooled texture may extend past the populated viewport.
+    vec2 radius = vec2(exp2(lod) * 0.5) / allocation;
+    vec2 sampleUv = clamp(uv * textureScale, radius, textureScale - radius);
+    vec2 edge = min(uv, 1.0 - uv) * viewSize;
+    coverage = smoothstep(0.0, 1.5, min(edge.x, edge.y));
+    return textureLod(image, sampleUv, lod) * coverage;
+}
 
 void main() {
     vec2 tc = mix(vTexCoord, vAffineTexCoord, uAffine);
@@ -84,48 +111,51 @@ void main() {
     MaterialBrdf material = materialBrdf(albedo, normal, view, roughness, metallic, reflectivity,
                                            mix(uSurfaceReflectance, uWindowReflectance, glass));
     roughness = material.roughness;
-    vec3 reflection = reflect(-view, normal);
-    vec3 environment = reflectedEnvironment(reflection, normal, clamp(roughness, 0.08, 1.0));
-    vec3 worldEnvironment = environment;
-    if (uHasCloudSky && glass > 0.0) {
-        vec3 sky = linearColor(sampleCloudSky(reflection));
-        worldEnvironment = mix(environment, sky, smoothstep(-0.08, 0.04, reflection.y));
-    }
-    if (uHasSkyPanorama && !uHasCloudSky && glass > 0.0) {
-        vec3 sky = linearColor(panoramaNight(samplePanorama(reflection), uSkyPanoramaNight));
-        // The bitmap has no ground detail. Nearby streets and actors come from
-        // the planar capture; retain the analytic ground farther away.
-        worldEnvironment = mix(environment, sky, smoothstep(-0.08, 0.04, reflection.y));
-    }
-    if (uHasWorldReflection && glass > 0.0) {
-        // The sRGB cubemap supplies decoded linear radiance to the BRDF.
-        // The geometric reflection ray stays fixed as roughness blurs the mip chain.
-        float lod = (roughness * roughness) * uWorldReflectionMaxLod;
-        vec3 world = textureLod(uWorldReflection, reflection, lod).rgb;
-        worldEnvironment = world;
-    }
-    if (uHasPlanarReflection && glass > 0.0) {
-        // The same mirrored camera projects the capture and the actual world
-        // position on the facade; albedo tiling never stretches the reflection.
-        vec4 projected = uPlanarReflectionViewProjection * vec4(vWorldPosition, 1.0);
-        vec2 reflectionUv = projected.xy / max(projected.w, 0.00001) * 0.5 + 0.5;
-        if (projected.w > 0.0 && all(greaterThanEqual(reflectionUv, vec2(0.0))) &&
-            all(lessThanEqual(reflectionUv, vec2(1.0)))) {
-            float lod = (roughness * roughness) * uPlanarReflectionMaxLod;
-            // Persistent buffers may be larger than the current cropped view.
-            // Sample only its populated viewport, including at blurred mip levels.
-            vec2 texelRadius = vec2(exp2(lod) * 0.5) / vec2(textureSize(uPlanarReflection, 0));
-            vec2 sampleUv = clamp(reflectionUv * uPlanarReflectionTextureScale, texelRadius,
-                                  uPlanarReflectionTextureScale - texelRadius);
-            vec3 world = textureLod(uPlanarReflection, sampleUv, lod).rgb;
-            worldEnvironment = mix(worldEnvironment, world, uPlanarReflectionStrength);
+    vec4 localCapture = vec4(0.0);
+    if (uHasPlanarReflection && uPlanarReflectionStrength > 0.0) {
+        float coverage;
+        localCapture = samplePlanarCapture(uPlanarReflection, vPlanarPosition, uPlanarReflectionTextureScale,
+                                           uPlanarReflectionMaxLod, roughness, glass, coverage);
+        if (uPlanarReflectionTransition < 1.0) {
+            float previousCoverage;
+            vec4 previous = samplePlanarCapture(uPreviousPlanarReflection, vPreviousPlanarPosition,
+                                                uPreviousPlanarReflectionTextureScale, uPreviousPlanarReflectionMaxLod,
+                                                roughness, glass, previousCoverage);
+            // Coverage of the crop is independent of the captured geometry's alpha. A valid capture fills gaps
+            // in the other crop, while a valid sky ray still participates in the blend.
+            float mixedCoverage = mix(previousCoverage, coverage, uPlanarReflectionTransition);
+            localCapture = mix(previous, localCapture, uPlanarReflectionTransition) *
+                           (max(previousCoverage, coverage) / max(mixedCoverage, 0.00001));
         }
+        localCapture *= uPlanarReflectionStrength;
     }
-    // Apply the pane mask once, after choosing the capture. Reapplying it at
-    // each stage leaves a displaced cubemap image underneath the planar one.
-    environment = mix(environment, worldEnvironment, glass);
-    vec3 radiance = materialRadianceEnvironment(material, normal, vWorldPosition, view, shade, visibility,
-                                               occlusion, environment);
+    // Local capture color and coverage are premultiplied. Open rays keep sampling the live sky.
+    vec3 localReflection = localCapture.rgb;
+    float skyWeight = 1.0 - localCapture.a;
+    vec3 environment = localReflection;
+    if (glass != 1.0 || skyWeight > 0.0) {
+        vec3 reflection = reflect(-view, normal);
+        vec3 analytic = reflectedEnvironment(reflection, normal, clamp(roughness, 0.08, 1.0));
+        vec3 worldEnvironment = analytic;
+        if (glass > 0.0 && skyWeight > 0.0) {
+            if (uHasWorldReflection) {
+                float lod = (roughness * roughness) * uWorldReflectionMaxLod;
+                worldEnvironment = textureLod(uWorldReflection, reflection, lod).rgb;
+            } else if (reflection.y > -0.08 && uHasCloudSky) {
+                vec3 sky = linearColor(sampleCloudSky(reflection));
+                worldEnvironment = mix(analytic, sky, smoothstep(-0.08, 0.04, reflection.y));
+            } else if (reflection.y > -0.08 && uHasSkyPanorama) {
+                vec3 sky = linearColor(panoramaNight(samplePanorama(reflection), uSkyPanoramaNight));
+                worldEnvironment = mix(analytic, sky, smoothstep(-0.08, 0.04, reflection.y));
+            }
+        }
+        // Filtered pane edges share one mask for the finished reflection.
+        environment = mix(analytic, worldEnvironment * skyWeight + localReflection, glass);
+    }
+    float geometricLight = max(dot(geometricNormal, uSunDir), 0.0);
+    vec3 radiance = materialRadianceEnvironment(material, normal, vWorldPosition, view, shade, geometricLight,
+                                               visibility, occlusion, environment);
     vec3 surface = mix(displayColor(radiance), uHazeColor, clamp(uHaze, 0.0, 1.0));
     FragColor = vec4(distanceFog(surface), uAlpha);
+    writeQuadSurface(uAlpha, uAlphaCutoff);
 }
